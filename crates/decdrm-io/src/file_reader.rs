@@ -1,6 +1,7 @@
 //! Streaming WAV/FLAC reader built on symphonia.
 
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{TimeBase, Timestamp};
 
@@ -79,14 +80,119 @@ const _: () = {
     assert_send::<FileReader>();
 };
 
+/// A WAV whose `RIFF` or `data` size was never written, as a recorder that was not closed
+/// cleanly leaves it (SDR++ writes 0 in both fields while it records): the start of the
+/// file is handed to symphonia with the sizes put right, the file on disk is untouched.
+/// Without this the demuxer refuses the file ("invalid riff length").
+struct UnfinalisedWav {
+    file: File,
+    /// The corrected beginning of the file (the only bytes that differ).
+    head: Vec<u8>,
+    len: u64,
+    pos: u64,
+}
+
+impl Read for UnfinalisedWav {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let head_len = self.head.len() as u64;
+        if self.pos < head_len {
+            let n = buf.len().min((head_len - self.pos) as usize);
+            let at = self.pos as usize;
+            buf[..n].copy_from_slice(&self.head[at..at + n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        self.file.seek(SeekFrom::Start(self.pos))?;
+        let n = self.file.read(buf)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for UnfinalisedWav {
+    fn seek(&mut self, whence: SeekFrom) -> std::io::Result<u64> {
+        let pos = match whence {
+            SeekFrom::Start(p) => p as i128,
+            SeekFrom::Current(d) => self.pos as i128 + d as i128,
+            SeekFrom::End(d) => self.len as i128 + d as i128,
+        };
+        if pos < 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before the start"));
+        }
+        self.pos = pos as u64;
+        Ok(self.pos)
+    }
+}
+
+impl MediaSource for UnfinalisedWav {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.len)
+    }
+}
+
+/// Reads the start of `file` and, when it is a RIFF/WAVE file whose `RIFF` or `data` size
+/// does not agree with the file length (or is 0, or the streaming placeholder
+/// `0xFFFF_FFFF`), returns those bytes with the sizes filled in. `None` for every other
+/// file. Leaves the file positioned wherever the read ended.
+fn patch_unfinalised_wav(file: &mut File, len: u64) -> Option<Vec<u8>> {
+    /// Enough for every WAV header in practice (fmt, fact, LIST chunks and more).
+    const HEAD_LIMIT: u64 = 64 * 1024;
+    let want = HEAD_LIMIT.min(len) as usize;
+    let mut head = vec![0u8; want];
+    file.read_exact(&mut head).ok()?;
+    if head.len() < 12 || &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut patched = false;
+    let riff = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+    if len >= 8 && riff as u64 != len - 8 {
+        head[4..8].copy_from_slice(&((len - 8).min(u32::MAX as u64) as u32).to_le_bytes());
+        patched = true;
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= head.len() {
+        let size = u32::from_le_bytes([head[pos + 4], head[pos + 5], head[pos + 6], head[pos + 7]]) as u64;
+        if &head[pos..pos + 4] == b"data" {
+            let available = len - (pos as u64 + 8);
+            if size == 0 || size == u32::MAX as u64 || size > available {
+                let fixed = available.min(u32::MAX as u64) as u32;
+                head[pos + 4..pos + 8].copy_from_slice(&fixed.to_le_bytes());
+                patched = true;
+            }
+            break;
+        }
+        // Chunk bodies are padded to an even length.
+        let next = pos as u64 + 8 + size + (size & 1);
+        if next > head.len() as u64 {
+            break;
+        }
+        pos = next as usize;
+    }
+    patched.then_some(head)
+}
+
 impl FileReader {
     /// Opens `path` and prepares the first audio track for decoding.
     ///
     /// The container is detected from the file content (the extension is only a hint).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = File::open(&path).map_err(|e| Error::io(&path, e))?;
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let mut file = File::open(&path).map_err(|e| Error::io(&path, e))?;
+        let len = file.metadata().map_err(|e| Error::io(&path, e))?.len();
+        let mss = match patch_unfinalised_wav(&mut file, len) {
+            Some(head) => MediaSourceStream::new(
+                Box::new(UnfinalisedWav { file, head, len, pos: 0 }) as Box<dyn MediaSource>,
+                Default::default(),
+            ),
+            None => {
+                file.seek(SeekFrom::Start(0)).map_err(|e| Error::io(&path, e))?;
+                MediaSourceStream::new(Box::new(file) as Box<dyn MediaSource>, Default::default())
+            }
+        };
 
         let mut hint = Hint::new();
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -471,5 +577,41 @@ mod tests {
         assert_eq!(probe_sample_rate(dir.path().join("absent.wav")), None);
         std::fs::write(dir.path().join("not-audio.bin"), b"not a container").unwrap();
         assert_eq!(probe_sample_rate(dir.path().join("not-audio.bin")), None);
+    }
+
+    #[test]
+    fn a_recording_with_unwritten_riff_sizes_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unfinished.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 192_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&path, spec).unwrap();
+        for i in 0..2000i16 {
+            w.write_sample(i).unwrap();
+        }
+        w.finalize().unwrap();
+        // What SDR++ leaves behind when a recording is not closed cleanly: the RIFF size
+        // and the data chunk size are still 0.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let data = bytes.windows(4).position(|w| w == b"data").unwrap();
+        bytes[4..8].fill(0);
+        bytes[data + 4..data + 8].fill(0);
+        std::fs::write(&path, &bytes).unwrap();
+
+        assert_eq!(probe_sample_rate(&path), Some(192_000));
+        let mut r = FileReader::open(&path).unwrap();
+        assert_eq!(r.format(), AudioFormat::new(192_000, 2));
+        assert_eq!(r.total_frames(), Some(1000));
+        let all = r.read_all().unwrap();
+        assert_eq!(all.len(), 2000);
+        for (i, &s) in all.iter().enumerate() {
+            assert_eq!(s, (i as i16) as f32 / 32768.0);
+        }
+        // The file on disk is not modified by reading it.
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 }

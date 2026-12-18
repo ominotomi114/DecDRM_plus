@@ -1469,10 +1469,16 @@ needs 120 or 192 kHz; the input is resampled to whatever the receiver is configu
   | FAC ok / SDC ok / audio frames | 306 / 76 / 558, 0 concealed | identical |
 
   The remaining time is the xHE-AAC decoder (libxaac, ~1.7 s), the FFT-based spectrum
-  (0.12 s) and the fractional-delay resampler (0.21 s). A test decoding 192 kHz signals
-  from a SDR++ recording was not possible — that file turned out to be SDR++'s *audio*
-  recording (AM-demodulated, duplicated mono, at 192 kHz), not I/Q, and an unfinalised
-  WAV header.
+  (0.12 s) and the fractional-delay resampler (0.21 s).
+
+  The 192 kHz recording a user reported could not be tried as a signal: it is SDR++'s
+  *audio* recording (AM-demodulated, duplicated mono, at 192 kHz), not I/Q. Its WAV
+  header was also never finalised — SDR++ leaves the `RIFF` and `data` sizes at 0 while
+  recording — and symphonia refused it with "invalid riff length". `FileReader` now
+  wraps such a file in `UnfinalisedWav`, which serves the first 64 KB with the sizes
+  corrected (the file on disk is untouched); any other file goes straight to symphonia.
+  Test `a_recording_with_unwritten_riff_sizes_is_read` decodes a 192 kHz stereo file
+  whose two sizes are zeroed.
 
   *192 kHz and the virtual cable* (2026-12-18). The sound-card path was measured with
   `cargo run -p decdrm-io --example cable_loopback -- <out> <in> <rate> <seconds> <raw>`:
