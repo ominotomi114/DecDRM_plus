@@ -66,9 +66,17 @@ impl DelayDoppler {
     }
 }
 
+/// Seconds of new channel estimates after which the delay–Doppler map is rebuilt while
+/// displays keep asking for it. A map of a full mode-E window (2400 symbols at 192 kHz)
+/// takes some 30 ms, and the snapshot rate of the GUI (60 a second) is far higher than
+/// the map visibly changes (its Doppler resolution is 2 / [`WINDOW_S`] Hz).
+pub const REFRESH_S: Real = 0.25;
+
 /// The channel estimates of the last [`WINDOW_S`] seconds and the latest map, made when
 /// asked for ([`Self::map`], once per snapshot) rather than per symbol: a map costs
-/// about a millisecond, which would slow decoding a recording faster than real time.
+/// about a millisecond to tens of milliseconds, which would slow decoding a recording
+/// faster than real time. New estimates are collected in
+/// [`REFRESH_S`] worth of symbols before the map is rebuilt again.
 #[derive(Debug)]
 pub(crate) struct ChannelHistory {
     /// Transfer function per carrier (from `kmin`) and the cumulative timing shift of
@@ -77,6 +85,13 @@ pub(crate) struct ChannelHistory {
     max_rows: usize,
     /// Rows arrived since the map was made.
     stale: bool,
+    /// Rows arrived since the map was last rebuilt (at most `rebuild_rows`).
+    new_rows: usize,
+    /// New rows needed before a map is rebuilt (one [`REFRESH_S`] of symbols).
+    rebuild_rows: usize,
+    /// Wall time of the last rebuild: a recording decoded faster than real time must
+    /// not remake the map at every snapshot either.
+    last_build: Option<std::time::Instant>,
     kmin: i32,
     fft_size: usize,
     symbol_s: Real,
@@ -106,10 +121,14 @@ impl ChannelHistory {
             // Mode E (DRM+) reception is not implemented yet; widest DRM30 value.
             RobustnessMode::E => 10.0,
         };
+        let max_rows = (WINDOW_S / symbol_s).round() as usize;
         Self {
             rows: VecDeque::new(),
-            max_rows: (WINDOW_S / symbol_s).round() as usize,
+            max_rows,
             stale: false,
+            new_rows: 0,
+            rebuild_rows: ((REFRESH_S / symbol_s).round() as usize).clamp(1, (max_rows / 4).max(1)),
+            last_build: None,
             kmin: map.kmin,
             fft_size: mode.fft_size_at(rate),
             symbol_s,
@@ -134,19 +153,29 @@ impl ChannelHistory {
         row.extend_from_slice(chan);
         self.rows.push_back((row, cum_shift));
         self.stale = true;
+        self.new_rows = (self.new_rows + 1).min(self.rebuild_rows);
     }
 
     pub fn clear(&mut self) {
         self.rows.clear();
         self.stale = false;
+        self.new_rows = 0;
+        self.last_build = None;
         self.map = None;
     }
 
-    /// The map of the rows so far, made anew if rows arrived since the last one; none
-    /// before half the window is filled.
+    /// The map of the rows so far, made anew once [`REFRESH_S`] worth of new symbols
+    /// arrived since the last one, at most once per [`REFRESH_S`] of wall time (or at
+    /// the first ask); none before half the window is filled. A display may ask at
+    /// every snapshot: between rebuilds it gets the map it has, which is a little older
+    /// than the rows behind it.
     pub fn map(&mut self) -> Option<&DelayDoppler> {
-        if self.stale && self.rows.len() >= self.max_rows / 2 {
+        let wall_ok = self.last_build.is_none_or(|t| t.elapsed().as_secs_f64() >= REFRESH_S);
+        let old_enough = self.map.is_none() || (self.new_rows >= self.rebuild_rows && wall_ok);
+        if self.stale && self.rows.len() >= self.max_rows / 2 && old_enough {
             self.stale = false;
+            self.new_rows = 0;
+            self.last_build = Some(std::time::Instant::now());
             let range = (-0.25 * self.guard_ms, 1.25 * self.guard_ms);
             self.map = delay_doppler(
                 self.rows.make_contiguous(),
@@ -359,10 +388,20 @@ mod tests {
         // A flat channel: one path at delay 0, Doppler 0.
         let (tau, nu) = peak(m);
         assert!(tau.abs() < 0.05 && nu.abs() < 0.05, "{tau} {nu}");
-        // Made once per new data: asked again, the same map; a new row, a new one.
+        // Asked again without new data: the same map. One new row is too little to
+        // rebuild it for (a map is remade once REFRESH_S of symbols is new): the old
+        // map is handed out and the row stays pending.
         assert!(!hist.stale && hist.map().is_some());
         hist.push(&row, 0);
         assert!(hist.stale);
+        assert!(hist.map().is_some() && hist.stale);
+        for _ in 1..hist.rebuild_rows {
+            hist.push(&row, 0);
+        }
+        // Enough new symbols, but not enough wall time yet (a decode faster than real
+        // time would otherwise remake the map at every snapshot): the old map stays.
+        assert!(hist.map().is_some() && hist.stale);
+        hist.last_build = None;
         assert!(hist.map().is_some() && !hist.stale);
         // A new layout (other row length) starts afresh.
         hist.push(&row[..100], 0);

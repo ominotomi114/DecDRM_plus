@@ -68,6 +68,12 @@ pub struct EngineConfig {
     /// status line), 1/60 s for the GUI's plots, which then follow the channel symbol
     /// by symbol. Live input is read in pieces no longer than this.
     pub publish_interval: Duration,
+    /// Build the plot data of the snapshots (input spectrum and waterfall, constellation
+    /// and channel plots, delay–Doppler map, audio spectrum). On by default, since the
+    /// GUI draws them; a headless decode (`decdrm rx`) has no use for them and turns
+    /// this off — the delay–Doppler map alone costs tens of milliseconds per snapshot
+    /// at 192 kHz (mode E).
+    pub plots: bool,
     /// Remote control: accept RCI commands (TS 102 349) here — tune, select a service.
     pub rci_listen: Option<decdrm_mdi::net::UdpOrigin>,
     /// Start with the RF monitor on (see [`Command::SetMonitor`]).
@@ -93,6 +99,7 @@ impl Default for EngineConfig {
             data_dir: None,
             log: None,
             publish_interval: Duration::from_millis(100),
+            plots: true,
             rci_listen: None,
             monitor: false,
             smooth_sbr: false,
@@ -257,6 +264,18 @@ fn worker(
         }
         rcfg
     };
+    // Diagnostic breakdown of the worker thread (DECDRM_RX_PROFILE, the same switch the
+    // receiver's own profile uses). Printed on stdout when the input ends.
+    let profile = std::env::var_os("DECDRM_RX_PROFILE").is_some();
+    #[derive(Default)]
+    struct WorkProfile {
+        read_s: f64,
+        push_s: f64,
+        audio_s: f64,
+        publish_s: f64,
+        spectrum_s: f64,
+    }
+    let mut wprof = WorkProfile::default();
     let mut session = match &cfg.input {
         InputSpec::Diversity(specs) => Session::new_diversity([
             receiver_for(&specs[0], source.branch_info(0)),
@@ -357,8 +376,10 @@ fn worker(
                     if let Some(l) = logger.as_mut() {
                         l.finish(source.position_s(), &session, &snap)?;
                     }
-                    snap.audio_spectrum = fresh_audio_spectrum(&audio, last_audio_s, source.position_s());
-                    publish(shared, &mut snap, &mut session, &source, &audio, true);
+                    if cfg.plots {
+                        snap.audio_spectrum = fresh_audio_spectrum(&audio, last_audio_s, source.position_s());
+                    }
+                    publish(shared, &mut snap, &mut session, &source, &audio, true, cfg.plots);
                     return Ok(());
                 }
                 Command::Restart => {
@@ -419,7 +440,9 @@ fn worker(
             }
         }
 
+        let t_read = profile.then(Instant::now);
         let read = source.read_input(chunk_frames);
+        wprof.read_s += t_read.map_or(0.0, |t| t.elapsed().as_secs_f64());
         for line in source.take_log() {
             log(line, &mut snap);
         }
@@ -435,8 +458,10 @@ fn worker(
                 if let Some(l) = logger.as_mut() {
                     l.finish(source.position_s(), &session, &snap)?;
                 }
-                snap.audio_spectrum = fresh_audio_spectrum(&audio, last_audio_s, source.position_s());
-                publish(shared, &mut snap, &mut session, &source, &audio, true);
+                if cfg.plots {
+                    snap.audio_spectrum = fresh_audio_spectrum(&audio, last_audio_s, source.position_s());
+                }
+                publish(shared, &mut snap, &mut session, &source, &audio, true, cfg.plots);
                 return Err(e);
             }
         };
@@ -454,9 +479,11 @@ fn worker(
                     log(format!("audio output error: {e:#}"), &mut snap);
                 }
                 let mut events = Vec::new();
+                let t_push = profile.then(Instant::now);
                 for (b, frames) in branches.iter().enumerate().filter(|(_, f)| !f.is_empty()) {
                     events.extend(session.push_branch(b, frames));
                 }
+                wprof.push_s += t_push.map_or(0.0, |t| t.elapsed().as_secs_f64());
                 (events, false)
             }
             Some(Input::Mdi(frames)) => (frames.iter().flat_map(|f| session.push_mdi(f)).collect(), false),
@@ -471,7 +498,10 @@ fn worker(
                 SessionEvent::Log(l) => log(l, &mut snap),
                 SessionEvent::Audio(pcm) => {
                     last_audio_s = Some(t);
-                    if let Err(e) = audio.push(&pcm.samples, pcm.sample_rate, usize::from(pcm.channels)) {
+                    let t_audio = profile.then(Instant::now);
+                    let pushed = audio.push(&pcm.samples, pcm.sample_rate, usize::from(pcm.channels));
+                    wprof.audio_s += t_audio.map_or(0.0, |t| t.elapsed().as_secs_f64());
+                    if let Err(e) = pushed {
                         log(format!("audio output error: {e:#}"), &mut snap);
                     }
                 }
@@ -503,8 +533,20 @@ fn worker(
                 l.finish(source.position_s(), &session, &snap)?;
             }
             log(format!("end of input after {:.1} s", source.position_s()), &mut snap);
-            snap.audio_spectrum = fresh_audio_spectrum(&audio, last_audio_s, source.position_s());
-            publish(shared, &mut snap, &mut session, &source, &audio, true);
+            if cfg.plots {
+                let t_spec = profile.then(Instant::now);
+                snap.audio_spectrum = fresh_audio_spectrum(&audio, last_audio_s, source.position_s());
+                wprof.spectrum_s += t_spec.map_or(0.0, |t| t.elapsed().as_secs_f64());
+            }
+            let t_pub = profile.then(Instant::now);
+            publish(shared, &mut snap, &mut session, &source, &audio, true, cfg.plots);
+            wprof.publish_s += t_pub.map_or(0.0, |t| t.elapsed().as_secs_f64());
+            if profile {
+                println!(
+                    "worker profile: read {:.3} s, push {:.3} s, audio {:.3} s, publish {:.3} s (spectrum {:.3} s)",
+                    wprof.read_s, wprof.push_s, wprof.audio_s, wprof.publish_s, wprof.spectrum_s
+                );
+            }
             return Ok(());
         }
 
@@ -514,8 +556,14 @@ fn worker(
             l.tick(t, &session, &snap)?;
         }
         if last_publish.elapsed() >= cfg.publish_interval {
-            snap.audio_spectrum = fresh_audio_spectrum(&audio, last_audio_s, t);
-            publish(shared, &mut snap, &mut session, &source, &audio, false);
+            if cfg.plots {
+                let t_spec = profile.then(Instant::now);
+                snap.audio_spectrum = fresh_audio_spectrum(&audio, last_audio_s, t);
+                wprof.spectrum_s += t_spec.map_or(0.0, |t| t.elapsed().as_secs_f64());
+            }
+            let t_pub = profile.then(Instant::now);
+            publish(shared, &mut snap, &mut session, &source, &audio, false, cfg.plots);
+            wprof.publish_s += t_pub.map_or(0.0, |t| t.elapsed().as_secs_f64());
             last_publish = Instant::now();
         }
         if realtime && !audio.is_playing() && !cfg.input.is_mdi() {
@@ -575,12 +623,13 @@ fn publish(
     source: &Source,
     audio: &audio_out::AudioOut,
     finished: bool,
+    plots: bool,
 ) {
     snap.seq += 1;
     snap.rx = session.status().clone();
     snap.channel = session.ensemble().channel().copied();
     snap.msc = session.msc_stats;
-    snap.visuals = session.visuals();
+    snap.visuals = if plots { session.visuals() } else { Default::default() };
     snap.input.info = source.info().clone();
     snap.input.position_s = source.position_s();
     snap.input.finished = finished;

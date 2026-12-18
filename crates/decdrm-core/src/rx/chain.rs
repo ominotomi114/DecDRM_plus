@@ -119,6 +119,43 @@ pub(super) struct ChainOutput {
     pub events: Vec<ChainEvent>,
 }
 
+/// Stage timings of the last [`SymbolChain::process`] call, in seconds (see
+/// [`RxProfile`](super::RxProfile), which is where the receiver adds them up). All
+/// zeros unless the receiver was created with `DECDRM_RX_PROFILE` set.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct ChainProfile {
+    /// OFDM demodulation of the symbol window (FFT, cyclic-prefix timing).
+    pub ofdm_s: f64,
+    /// Pilot-based frame sync and frequency/SRO tracking.
+    pub framesync_s: f64,
+    /// Channel estimation, equalisation and cell demapping.
+    pub chanest_s: f64,
+    /// Copying the window into the replay history.
+    pub remember_s: f64,
+    /// Constellation plots and channel history for the displays.
+    pub capture_s: f64,
+    /// FAC/SDC/MSC extraction and decoding.
+    pub demap_s: f64,
+    /// Part of `chanest_s`: time-Wiener interpolation at the scattered pilots.
+    pub tw_s: f64,
+    /// Part of `chanest_s`: impulse-response tracking.
+    pub track_s: f64,
+    /// Part of `chanest_s`: rebuilding the frequency-Wiener filter.
+    pub freqwiener_s: f64,
+    /// Part of `chanest_s`: frequency interpolation to every carrier.
+    pub interp_s: f64,
+    /// Part of `chanest_s`: equalising the symbol.
+    pub equalise_s: f64,
+    /// Part of `chanest_s`: SNR/MER statistics.
+    pub quality_s: f64,
+    /// How many times the frequency-Wiener filter was rebuilt so far (diagnostic).
+    pub fw_updates: u64,
+}
+
+fn chain_since(t: Option<std::time::Instant>) -> f64 {
+    t.map_or(0.0, |t| t.elapsed().as_secs_f64())
+}
+
 /// MSC decoding parameters known from FAC and SDC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MscConfig {
@@ -198,6 +235,8 @@ pub(super) struct SymbolChain {
     /// Channel power rows and their count (see [`ChainVisuals::chan_rows`]).
     chan_rows: VecDeque<Vec<f32>>,
     chan_seq: u64,
+    profile: bool,
+    prof: ChainProfile,
 }
 
 impl SymbolChain {
@@ -259,8 +298,15 @@ impl SymbolChain {
             vis_msc: VecDeque::new(),
             chan_rows: VecDeque::new(),
             chan_seq: 0,
+            profile: std::env::var_os("DECDRM_RX_PROFILE").is_some(),
+            prof: ChainProfile::default(),
             map,
         })
+    }
+
+    /// Timings of the last [`SymbolChain::process`] call (all zeros unless profiling is on).
+    pub fn chain_profile(&self) -> ChainProfile {
+        self.prof
     }
 
     pub fn occupancy(&self) -> SpectrumOccupancy {
@@ -385,9 +431,14 @@ impl SymbolChain {
             alignment_lost: false,
             events: Vec::new(),
         };
+        self.prof = ChainProfile::default();
         let mut cells = std::mem::take(&mut self.cells);
+        let t = self.profile.then(std::time::Instant::now);
         self.ofdm.demodulate(&win.samples, &mut cells);
+        self.prof.ofdm_s = chain_since(t);
+        let t = self.profile.then(std::time::Instant::now);
         let fs = self.frame.process(&cells, win.shift);
+        self.prof.framesync_s = chain_since(t);
         out.sro_estimate = fs.sro_estimate;
         out.alignment_lost = fs.alignment_lost;
         // Track frequency from the start: the pilots are there in every symbol.
@@ -419,9 +470,21 @@ impl SymbolChain {
             self.history.clear();
         }
         let sf_sym = self.super_symbol(fs.symbol);
+        let t = self.profile.then(std::time::Instant::now);
         let eq = self.chanest.process(&cells, sf_sym, win.shift);
+        self.prof.chanest_s = chain_since(t);
+        let cp = self.chanest.chan_profile();
+        self.prof.tw_s = cp.time_wiener_s;
+        self.prof.track_s = cp.track_s;
+        self.prof.freqwiener_s = cp.freq_wiener_s;
+        self.prof.interp_s = cp.interp_s;
+        self.prof.equalise_s = cp.equalise_s;
+        self.prof.quality_s = cp.quality_s;
+        self.prof.fw_updates = cp.fw_updates;
         self.cells = cells;
+        let t = self.profile.then(std::time::Instant::now);
         self.remember(win, sf_sym);
+        self.prof.remember_s = chain_since(t);
         let track = self.chanest.last_track;
         if self.chanest.timing_tracking() {
             out.timing_adjust = track.timing_adjust;
@@ -430,9 +493,13 @@ impl SymbolChain {
         track_reset(&mut self.chanest);
 
         let Some(eq) = eq else { return out };
+        let t = self.profile.then(std::time::Instant::now);
         self.history.push(&eq.chan, eq.cum_shift);
         self.capture(&eq.cells, eq.sf_sym, &eq.chan);
+        self.prof.capture_s = chain_since(t);
+        let t = self.profile.then(std::time::Instant::now);
         self.demap(&eq.cells, eq.symbol, &mut out.events);
+        self.prof.demap_s = chain_since(t);
         out
     }
 

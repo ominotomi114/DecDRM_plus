@@ -93,6 +93,31 @@ pub struct ChanStats {
     pub delay_ms: Real,
 }
 
+/// Stage timings of the last [`ChannelEstimator::process`] call, in seconds (see
+/// [`RxProfile`](super::RxProfile)). All zeros unless the receiver was created with
+/// `DECDRM_RX_PROFILE` set.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct ChanProfile {
+    /// Time-Wiener interpolation at the scattered-pilot grid.
+    pub time_wiener_s: f64,
+    /// Impulse-response tracker (delay spread, timing, SRO).
+    pub track_s: f64,
+    /// Rebuilding the frequency-Wiener filter for the current SNR and delay spread.
+    pub freq_wiener_s: f64,
+    /// Frequency interpolation to every carrier.
+    pub interp_s: f64,
+    /// Equalising the delayed symbol.
+    pub equalise_s: f64,
+    /// SNR/MER/WMER and per-carrier quality statistics.
+    pub quality_s: f64,
+    /// How many times the frequency-Wiener filter was rebuilt so far (diagnostic).
+    pub fw_updates: u64,
+}
+
+fn chan_since(t: Option<std::time::Instant>) -> f64 {
+    t.map_or(0.0, |t| t.elapsed().as_secs_f64())
+}
+
 #[derive(Debug)]
 pub struct ChannelEstimator {
     map: Arc<CellMap>,
@@ -143,6 +168,27 @@ pub struct ChannelEstimator {
     delay_hist: VecDeque<Real>,
     /// Latest outputs of the impulse-response tracker.
     pub last_track: TrackOutput,
+    /// Arguments of the frequency-Wiener filter currently held in `fw_taps`: quantised SNR,
+    /// delay-spread length ratio and offset ratio. The filters are rebuilt only when this
+    /// key changes (the delay spread is an integer number of impulse-response samples in
+    /// Real form, the SNR is quantised — see [`quantize_snr`]).
+    fw_valid: bool,
+    fw_snr_q: Real,
+    fw_len_ratio: Real,
+    fw_offs_ratio: Real,
+    /// Number of frequency-Wiener filter rebuilds (diagnostic).
+    fw_updates: u64,
+    profile: bool,
+    prof: ChanProfile,
+}
+
+/// Quantise a linear SNR to a quarter of a decibel (the filter is a smooth function of
+/// the SNR; re-tapping at 0.25 dB steps is indistinguishable from rebuilding every
+/// symbol, at a fraction of the cost when the estimate sits in one step).
+fn quantize_snr(snr: Real) -> Real {
+    let db = 10.0 * snr.max(1.0).log10();
+    let q = (db * 4.0).round() / 4.0;
+    10f64.powf(q / 10.0)
 }
 
 impl ChannelEstimator {
@@ -220,16 +266,34 @@ impl ChannelEstimator {
             stats: ChanStats::default(),
             delay_hist: VecDeque::new(),
             last_track: TrackOutput::default(),
+            fw_valid: false,
+            fw_snr_q: 0.0,
+            fw_len_ratio: 0.0,
+            fw_offs_ratio: 0.0,
+            fw_updates: 0,
+            profile: std::env::var_os("DECDRM_RX_PROFILE").is_some(),
+            prof: ChanProfile::default(),
             map,
         };
         let (gn, gd) = est.map.mode().guard_ratio();
-        est.update_freq_wiener(10f64.powf(INIT_SNR_WIEN_FREQ_DB / 10.0), gn as Real / gd as Real, 0.0);
+        let snr_q = quantize_snr(10f64.powf(INIT_SNR_WIEN_FREQ_DB / 10.0));
+        let len_ratio = gn as Real / gd as Real;
+        est.update_freq_wiener(snr_q, len_ratio, 0.0);
+        est.fw_valid = true;
+        est.fw_snr_q = snr_q;
+        est.fw_len_ratio = len_ratio;
+        est.fw_offs_ratio = 0.0;
         est
     }
 
     /// Channel-estimation delay in symbols.
     pub fn delay(&self) -> usize {
         self.tw.delay
+    }
+
+    /// Timings of the last [`ChannelEstimator::process`] call (zeros unless profiling is on).
+    pub fn chan_profile(&self) -> ChanProfile {
+        ChanProfile { fw_updates: self.fw_updates, ..self.prof }
     }
 
     /// Enable Wiener-filter adaptation in time (Dream enables it on entering tracking).
@@ -323,7 +387,10 @@ impl ChannelEstimator {
 
         let snr_pil = self.snr_estimate * self.snr_pil_corr;
         let mut grid = std::mem::take(&mut self.grid);
+        self.prof = ChanProfile::default();
+        let t = self.profile.then(std::time::Instant::now);
         let snr_after_ti = self.tw.estimate(&map, sym, sf, self.cum_shift, out_cum, snr_pil, &mut grid);
+        self.prof.time_wiener_s = chan_since(t);
         if let Some(dc) = self.dc_grid {
             grid[dc] = Cplx::new(0.0, 0.0);
         }
@@ -335,11 +402,26 @@ impl ChannelEstimator {
         }
 
         // Impulse-response tracking and delay spread.
+        let t = self.profile.then(std::time::Instant::now);
         self.last_track = self.track.process(&grid, shift);
-        let t = self.last_track;
-        self.update_freq_wiener(snr_after_ti, t.pds_len / self.n_car as Real, t.pds_offset / self.n_car as Real);
+        self.prof.track_s = chan_since(t);
+        let track_out = self.last_track;
+        let len_ratio = track_out.pds_len / self.n_car as Real;
+        let offs_ratio = track_out.pds_offset / self.n_car as Real;
+        let snr_q = quantize_snr(snr_after_ti);
+        if !self.fw_valid || snr_q != self.fw_snr_q || len_ratio != self.fw_len_ratio || offs_ratio != self.fw_offs_ratio {
+            let t_fw = self.profile.then(std::time::Instant::now);
+            self.update_freq_wiener(snr_q, len_ratio, offs_ratio);
+            self.prof.freq_wiener_s = chan_since(t_fw);
+            self.fw_valid = true;
+            self.fw_snr_q = snr_q;
+            self.fw_len_ratio = len_ratio;
+            self.fw_offs_ratio = offs_ratio;
+            self.fw_updates += 1;
+        }
 
         // Frequency interpolation.
+        let t = self.profile.then(std::time::Instant::now);
         let mut chan = vec![Cplx::new(0.0, 0.0); self.n_car];
         for (j, h) in chan.iter_mut().enumerate() {
             let off = self.fw_offset[j];
@@ -349,9 +431,11 @@ impl ChannelEstimator {
             }
             *h = acc;
         }
+        self.prof.interp_s = chan_since(t);
         self.grid = grid;
 
         // Equalise the delayed symbol.
+        let t = self.profile.then(std::time::Instant::now);
         let (data, out_s, out_s_frame, cum_shift) = self.hist.front().expect("history filled");
         let (out_s, out_s_frame, cum_shift) = (*out_s, *out_s_frame, *cum_shift);
         let cells: Vec<EqCell> = data
@@ -362,10 +446,13 @@ impl ChannelEstimator {
                 if p > 0.0 { EqCell { sig: r / h, chan: p } } else { EqCell { sig: Cplx::new(0.0, 0.0), chan: 0.0 } }
             })
             .collect();
+        self.prof.equalise_s = chan_since(t);
 
         // The map row is per super frame; the caller demaps and captures by the
         // frame-relative symbol, which is what `EqSymbol::symbol` has always meant.
+        let t = self.profile.then(std::time::Instant::now);
         self.update_quality(&map, &cells, out_s);
+        self.prof.quality_s = chan_since(t);
         Some(EqSymbol { symbol: out_s_frame, sf_sym: out_s, cells, chan, cum_shift })
     }
 

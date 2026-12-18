@@ -165,6 +165,9 @@ needs 120 or 192 kHz; the input is resampled to whatever the receiver is configu
 - [x] **M10 Polish** — performance, Linux verification, docs.
       *Done:* performance measured, no hot spot worth optimising: the receiver decodes
       10 kHz signals at 100–150× real time and 20 kHz ones at ~45× on one core;
+      (re-measured 2026-12-18: at 192 kHz the frequency-domain Wiener filters were
+      rebuilt on every symbol and the delay–Doppler map on every snapshot; with those
+      fixed a 192 kHz DRM+ signal decodes ~2.5× faster — see *Decoding speed* below);
       EnCodec encodes/decodes at ~15× real time; the GUI needs 2–6 % of a core while
       decoding live (~12 frames/s, < 1 ms per frame; a frame per input event while the
       mouse moves). Linux: the manual GitHub Actions workflow builds, tests and lints
@@ -1438,6 +1441,59 @@ needs 120 or 192 kHz; the input is resampled to whatever the receiver is configu
   each decode 70 frames each with none concealed — and the reference DRM+ recordings (from the
   same Spark tool chain) already decode with the built-in path, so the receiver needed nothing
   new.
+
+  *Decoding speed* (2026-12-18). A mode E signal at 192 kHz decoded about 5× slower than real
+  time in a debug build. `DECDRM_RX_PROFILE=1` (CLI, engine) and `cargo run -p decdrm-engine
+  --example rxbench -- FILE` print where the time goes; on 31.2 s of DRM+ `Receiver::push` took
+  2.44 s, of which the channel estimator's **frequency-domain Wiener filters** were 1.60 s:
+  `update_freq_wiener` ran on every symbol and rebuilt its 13 filters (sinc correlations,
+  Levinson recursion, `from_polar` for every tap) although the noise level and the pilot
+  grid only change by the quantised SNR (`snr` rounded to 0.25 dB) and the two integer
+  ratios of the pilot block. `ChannelEstimator` now keeps those filters until one of the
+  three keys changes: 12 000 rebuilds became 201 and the PHY dropped to 0.82 s (~38× real
+  time). The NCO no longer computes `from_polar` per sample but rotates a unit phasor per
+  block of 256 samples (2.84 → 2.60 s at the time), and the delay–Doppler map — rebuilt
+  inside `Receiver::visuals` on the worker thread whenever a snapshot was taken, ~30 ms at
+  mode E (2400 rows × 16384-point Doppler FFT) against 0.10 ms for the clones — is
+  throttled in `ChannelHistory`: at most once per 0.25 s of new estimates, and never more
+  often than 0.25 s wall time. The throttle only applies to new maps; a freshly cleared
+  history rebuilds at once. The engine also gained `EngineConfig::plots` (default `true`):
+  plots of snapshots cost tens of ms at 192 kHz, so the CLI (headless, its snapshots are
+  only logged) sets it to `false`.
+
+  | 31.2 s of mode E, 192 kHz, dev build | before | after |
+  |---|---|---|
+  | `processed … in` (CLI, no `--out`) | 6.2–6.7 s | **2.68–2.72 s** (11.5× real time) |
+  | `Receiver::push` (PHY) | 2.44 s | 0.82 s (38× real time) |
+  | engine worker: publish | 0.80 s | 0.000 s with `plots: false` |
+  | FAC ok / SDC ok / audio frames | 306 / 76 / 558, 0 concealed | identical |
+
+  The remaining time is the xHE-AAC decoder (libxaac, ~1.7 s), the FFT-based spectrum
+  (0.12 s) and the fractional-delay resampler (0.21 s). A test decoding 192 kHz signals
+  from a SDR++ recording was not possible — that file turned out to be SDR++'s *audio*
+  recording (AM-demodulated, duplicated mono, at 192 kHz), not I/Q, and an unfinalised
+  WAV header.
+
+  *192 kHz and the virtual cable* (2026-12-18). The sound-card path was measured with
+  `cargo run -p decdrm-io --example cable_loopback -- <out> <in> <rate> <seconds> <raw>`:
+  independent white noise per channel into one endpoint, capture from another. VB-Audio's
+  192 kHz pairs — playback "Динамики (2- VB-Audio Cable A)" → capture "CABLE-A Output
+  (2- VB-Audio Cable A)", and likewise the "VB-Audio Cable B" pair — return exactly every
+  second sample held: y[2k] = y[2k+1] = (x[2k] + x[2k+1]) / 2. The measured response is
+  |H(f)| = cos²(π f / 192000) (fitted taps h[−1] = +0.2507, h[0] = +0.5010, h[1] = +0.2491,
+  the rest ≤ 0.002), i.e. −0.1 dB at 10 kHz, −0.5 dB at 20 kHz, −2 dB at 40 kHz and −3 dB
+  at 47.5 kHz, with alias images around 96 kHz−f at −6 dB (residual ≈ 0.23 of the power
+  in the 32–64 kHz range). The median |H| by band: 0.94 at 10–20 kHz, 0.84 at 20–30,
+  0.71 at 30–40, 0.54 at 40–50, 0.11 at 70–80. In DRM+ mode E the outer carriers are
+  therefore cut by up to ~3 dB and mixed with a mirror image — that is the cable, not
+  DecDRM: the decoder's own 48 kHz path is flat. VB-Audio's 48 kHz "Virtual Cable" pair
+  is clean (power ratio 0.99–1.0 up to 24 kHz, gain 0.927, per-half-second correlation
+  1.0 after start). Asking a 192 kHz-native VB-Audio endpoint for 48 kHz
+  goes through the Windows resampler (0.95 at 5–10 kHz, 0.81 at 10–20, 0.62 at 20–24),
+  and the two "CABLE-A" capture endpoints belong to different cables ("CABLE-A Output
+  (2- …)" pairs with "Динамики (2- …)"; "CABLE-A Input" pairs with "CABLE-A Output
+  (VB-Audio Cable A)"). For DRM+ at 192 kHz: use a cable that passes 0–48 kHz flat (or
+  a 48 kHz-native pair if the signal fits), not the 192 kHz VB-Audio endpoints.
 
 ## Conventions
 

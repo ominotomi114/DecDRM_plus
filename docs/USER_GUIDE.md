@@ -834,6 +834,18 @@ starts from the SDC; SDC and MSC decode a few seconds later as usual.
 - Check the *Buffer* and *Drift* figures of the audio output. The drift loop needs a
   few seconds after the start.
 
+**DRM+ (mode E) at 192 kHz is not found, or decodes badly, through a virtual cable.**
+Check what the cable does to the top of the band. VB-Audio's 192 kHz endpoints
+(for example "Динамики (2- VB-Audio Cable A)" played into "CABLE-A Output
+(2- VB-Audio Cable A)", or the "VB-Audio Cable B" pair) average every two samples:
+their response is cos²(π f / 192000), −2 dB at 40 kHz and −3 dB at 47.5 kHz, with
+images around 96 kHz − f. That is the cable driver, not DecDRM: the decoder's own
+48 kHz path is flat. Use a cable that passes 0–48 kHz unchanged, or the 48 kHz
+pair if the SDR's signal fits its band (for a 10 kHz DRM30 signal that is enough).
+The same filter is not there at 48 kHz: VB-Audio's plain "Virtual Cable" is flat
+there. For the measurement see "192 kHz and the virtual cable" in
+[docs/DESIGN.md](DESIGN.md).
+
 **The GUI is slow.** While the receiver runs it redraws ten times a second, which costs
 a few percent of one core. Moving the mouse over the window adds a frame per event.
 

@@ -288,6 +288,8 @@ fn rx(a: RxArgs) -> Result<()> {
         data_dir: a.data_dir.clone(),
         smooth_sbr: a.smooth_sbr,
         conceal_dropouts: !a.no_conceal_dropouts,
+        // The plots are for the GUI: a headless decode skips their (speed) cost.
+        plots: false,
         log: a.log.clone().map(|p| LogConfig { interval_s: a.log_interval, ..LogConfig::new(p) }),
         ..EngineConfig::default()
     });

@@ -328,6 +328,63 @@ impl InputSpectrum {
     }
 }
 
+/// Wall-clock breakdown of [`Receiver::push`], in seconds, for diagnostics. Empty unless
+/// the environment variable `DECDRM_RX_PROFILE` is set before the receiver is created
+/// (one `Instant::now` per stage and chunk is cheap, but not free).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct RxProfile {
+    /// Whole `push` calls, including event collection.
+    pub push_s: f64,
+    /// Interleaved f32 input → complex working-rate samples.
+    pub input_s: f64,
+    /// Level spectrum for the visual displays.
+    pub spectrum_s: f64,
+    /// SRO-correcting fractional resampler.
+    pub resampler_s: f64,
+    /// Frequency acquisition (spectrum scan) while searching for a signal.
+    pub acq_s: f64,
+    /// Automatic gain / power bookkeeping.
+    pub power_s: f64,
+    /// Mixing to baseband (NCO).
+    pub mix_s: f64,
+    /// Time sync: decimation, timing and mode detection.
+    pub timesync_s: f64,
+    /// Windows handed to the symbol chain: OFDM demodulation, channel estimation,
+    /// frame sync, FAC/SDC/MSC decoding.
+    pub window_s: f64,
+    /// Part of `window_s`: OFDM demodulation.
+    pub ofdm_s: f64,
+    /// Part of `window_s`: frame sync and frequency/SRO tracking.
+    pub framesync_s: f64,
+    /// Part of `window_s`: channel estimation and equalisation.
+    pub chanest_s: f64,
+    /// Part of `window_s`: keeping the window for a possible replay.
+    pub remember_s: f64,
+    /// Part of `window_s`: constellation plots and channel history (display data).
+    pub capture_s: f64,
+    /// Part of `window_s`: FAC/SDC/MSC extraction and decoding.
+    pub demap_s: f64,
+    /// Part of `chanest_s`: time-Wiener interpolation at the scattered pilots.
+    pub tw_s: f64,
+    /// Part of `chanest_s`: impulse-response tracking.
+    pub track_s: f64,
+    /// Part of `chanest_s`: rebuilding the frequency-Wiener filter.
+    pub freqwiener_s: f64,
+    /// Part of `chanest_s`: frequency interpolation to every carrier.
+    pub interp_s: f64,
+    /// Part of `chanest_s`: equalising the symbol.
+    pub equalise_s: f64,
+    /// Part of `chanest_s`: SNR/MER statistics.
+    pub quality_s: f64,
+    /// How many times the channel estimator rebuilt its frequency-Wiener filter so far
+    /// (diagnostic; reset when the estimator is rebuilt on a frame-alignment change).
+    pub fw_updates: u64,
+}
+
+fn since(t: Option<std::time::Instant>) -> f64 {
+    t.map_or(0.0, |t| t.elapsed().as_secs_f64())
+}
+
 pub struct Receiver {
     cfg: ReceiverConfig,
     input: InputConverter,
@@ -344,7 +401,10 @@ pub struct Receiver {
     conj: bool,
     dc_hz: Real,
     track_hz: Real,
-    nco_phase: Real,
+    /// Mixer phasor e^{-j·phase} at the next input sample. It is rotated by a constant
+    /// step per sample (one complex multiply instead of a sin/cos pair) and put back on
+    /// the unit circle once per piece, see [`Self::feed_baseband`].
+    nco: Cplx,
     mixed: Vec<Cplx>,
     timesync: TimeSync,
     chain: Option<SymbolChain>,
@@ -378,6 +438,9 @@ pub struct Receiver {
     events: Vec<ReceiverEvent>,
     /// Input frames pushed so far (the time of `MscCells`).
     samples_in: u64,
+    /// Whether to time the stages into `prof` (`DECDRM_RX_PROFILE`).
+    profile: bool,
+    prof: RxProfile,
 }
 
 impl Receiver {
@@ -409,7 +472,7 @@ impl Receiver {
             conj: false,
             dc_hz: 0.0,
             track_hz: 0.0,
-            nco_phase: 0.0,
+            nco: Cplx::new(1.0, 0.0),
             mixed: Vec::new(),
             timesync: TimeSync::new_at(mode, cfg.working_rate),
             chain: None,
@@ -432,6 +495,8 @@ impl Receiver {
             status: RxStatus::default(),
             events: Vec::new(),
             samples_in: 0,
+            profile: std::env::var_os("DECDRM_RX_PROFILE").is_some(),
+            prof: RxProfile::default(),
             cfg,
         }
     }
@@ -442,6 +507,17 @@ impl Receiver {
 
     pub fn status(&self) -> &RxStatus {
         &self.status
+    }
+
+    /// Stage timings accumulated since the last [`Receiver::reset_profile`]; all zeros
+    /// unless `DECDRM_RX_PROFILE` was set in the environment before the receiver was made.
+    pub fn profile(&self) -> RxProfile {
+        self.prof
+    }
+
+    /// Zero the [`RxProfile`] accumulators (call before the measurement you care about).
+    pub fn reset_profile(&mut self) {
+        self.prof = RxProfile::default();
     }
 
     /// Set the MSC decoding parameters (from FAC + SDC multiplex description). MSC
@@ -602,30 +678,40 @@ impl Receiver {
     /// Feed interleaved samples (any number of frames) at the working rate and return the
     /// events produced.
     pub fn push(&mut self, interleaved: &[f32]) -> Vec<ReceiverEvent> {
+        let t_push = self.profile.then(std::time::Instant::now);
         let ch = self.cfg.channels.max(1);
         // Small chunks keep the feedback loops responsive.
         for chunk in interleaved.chunks(512 * ch) {
             self.push_chunk(chunk);
         }
+        self.prof.push_s += since(t_push);
         std::mem::take(&mut self.events)
     }
 
     fn push_chunk(&mut self, chunk: &[f32]) {
         self.samples_in += (chunk.len() / self.cfg.channels.max(1)) as u64;
+        let t = self.profile.then(std::time::Instant::now);
         self.conv.clear();
         self.input.process(chunk, &mut self.conv);
+        self.prof.input_s += since(t);
+        let t = self.profile.then(std::time::Instant::now);
         self.spectrum.push(&self.conv);
+        self.prof.spectrum_s += since(t);
         self.res.clear();
         let fs = Real::from(self.fs());
         let sro = self.sro_hz.clamp(-MAX_SRO_HZ, MAX_SRO_HZ);
         let ratio = fs / (fs - sro);
+        let t = self.profile.then(std::time::Instant::now);
         self.resampler.process(&self.conv, ratio, &mut self.res);
+        self.prof.resampler_s += since(t);
         let samples = std::mem::take(&mut self.res);
         if let Some(p0) = self.acq_power
             && !samples.is_empty()
         {
+            let t = self.profile.then(std::time::Instant::now);
             let p = samples.iter().map(|s| s.norm_sqr()).sum::<Real>() / samples.len() as Real;
             self.loud_samples = if p > ACQ_POWER_JUMP * p0 { self.loud_samples + samples.len() } else { 0 };
+            self.prof.power_s += since(t);
         }
 
         if let Some(acq) = self.acq.as_mut() {
@@ -637,7 +723,10 @@ impl Receiver {
                 let d = self.pending.len() - max_pending;
                 self.pending.drain(..d);
             }
-            if let Some(a) = acq.push(&samples) {
+            let t = self.profile.then(std::time::Instant::now);
+            let found = acq.push(&samples);
+            self.prof.acq_s += since(t);
+            if let Some(a) = found {
                 self.acq = None;
                 self.conj = a.inverted;
                 self.dc_hz = if a.inverted { -a.dc_hz } else { a.dc_hz };
@@ -667,21 +756,29 @@ impl Receiver {
     fn feed_baseband(&mut self, samples: &[Cplx]) {
         // Process in pieces so frequency corrections take effect quickly.
         for piece in samples.chunks(256) {
+            let t_mix = self.profile.then(std::time::Instant::now);
             self.mixed.clear();
             let fs = Real::from(self.fs());
             let w = 2.0 * PI * (self.dc_hz + self.track_hz) / fs;
+            // Rotate a unit phasor by a constant step instead of calling sin and cos
+            // for every sample: the mixed baseband is the same, sample for sample
+            // (the phasor is renormalised below so rounding cannot make it spiral).
+            let rot = Cplx::from_polar(1.0, -w);
             for &s in piece {
                 let s = if self.conj { s.conj() } else { s };
-                self.mixed.push(s * Cplx::from_polar(1.0, -self.nco_phase));
-                self.nco_phase += w;
-                if self.nco_phase > PI {
-                    self.nco_phase -= 2.0 * PI;
-                } else if self.nco_phase < -PI {
-                    self.nco_phase += 2.0 * PI;
-                }
+                self.mixed.push(s * self.nco);
+                self.nco *= rot;
             }
+            let norm = self.nco.norm();
+            if norm > 0.0 {
+                self.nco /= norm;
+            }
+            self.prof.mix_s += since(t_mix);
             let mixed = std::mem::take(&mut self.mixed);
-            for ev in self.timesync.push(&mixed) {
+            let t_sync = self.profile.then(std::time::Instant::now);
+            let sync_events = self.timesync.push(&mixed);
+            self.prof.timesync_s += since(t_sync);
+            for ev in sync_events {
                 let TimeSyncEvent::ModeDetected { mode, .. } = ev;
                 self.events.push(ReceiverEvent::ModeDetected(mode));
                 if mode != self.mode || self.chain.is_none() {
@@ -692,14 +789,22 @@ impl Receiver {
                 self.symbols_without_fac = 0;
             }
             self.mixed = mixed;
-            while let Some(win) = self.timesync.next_window() {
+            loop {
+                let t = self.profile.then(std::time::Instant::now);
+                let win = self.timesync.next_window();
+                self.prof.timesync_s += since(t);
+                let Some(win) = win else { break };
+                let t = self.profile.then(std::time::Instant::now);
                 self.process_window(win);
+                self.prof.window_s += since(t);
                 if self.acq.is_some() {
                     // A restart happened inside; drop the rest of this block.
                     return;
                 }
             }
+            let t = self.profile.then(std::time::Instant::now);
             self.timesync.trim_unsynchronised();
+            self.prof.timesync_s += since(t);
         }
     }
 
@@ -771,6 +876,22 @@ impl Receiver {
         let fs = self.fs();
         let Some(chain) = self.chain.as_mut() else { return };
         let out = chain.process(&win);
+        if self.profile {
+            let cp = chain.chain_profile();
+            self.prof.ofdm_s += cp.ofdm_s;
+            self.prof.framesync_s += cp.framesync_s;
+            self.prof.chanest_s += cp.chanest_s;
+            self.prof.remember_s += cp.remember_s;
+            self.prof.capture_s += cp.capture_s;
+            self.prof.demap_s += cp.demap_s;
+            self.prof.tw_s += cp.tw_s;
+            self.prof.track_s += cp.track_s;
+            self.prof.freqwiener_s += cp.freqwiener_s;
+            self.prof.interp_s += cp.interp_s;
+            self.prof.equalise_s += cp.equalise_s;
+            self.prof.quality_s += cp.quality_s;
+            self.prof.fw_updates = cp.fw_updates;
+        }
         // The time-pilot monitor alone misfires on harsh channels (mode D on channels
         // 5/6); a good FAC CRC proves the alignment, so a failed one must confirm it.
         if out.alignment_lost && self.state == RxState::Locked && self.bad_facs >= 1 {
