@@ -20,8 +20,14 @@ const FFT_LEN_48: usize = 6 * 1024;
 /// [`FFT_LEN_48`] scaled to the working rate, keeping the bin width (and so the noise
 /// bandwidth the threshold was set for). Mode E runs at 120 or 192 kHz, where the fixed
 /// 48 kHz length would stretch the bin to 31 kHz.
+///
+/// Scale by multiplying first: 120 kHz is 2.5 × 48 kHz, and dividing the rate by 48 kHz in
+/// integers gave 2, so the FFT was 12288 long instead of 15360 and the bin 9.77 Hz instead
+/// of 7.8125 Hz. The pilot search looks in fixed bins (750, 2250, 3000 Hz at 7.8125 Hz a
+/// bin) and so found nothing at all at 120 kHz: DRM30 was only ever acquired there because
+/// the mode E plateau detector fired on it by mistake (see `detect_plateau`).
 fn fft_len_at(rate: WorkingRate) -> usize {
-    FFT_LEN_48 * (rate.hz() as usize / SAMPLE_RATE as usize).max(1)
+    FFT_LEN_48 * rate.hz() as usize / SAMPLE_RATE as usize
 }
 /// Pilot offsets from DC in FFT bins (750, 2250, 3000 Hz).
 const PILOT_BINS: [usize; 3] = [96, 288, 384];
@@ -37,8 +43,10 @@ pub fn analysis_span_at(rate: WorkingRate) -> usize {
     fft_len_at(rate) + (NUM_AVERAGE - 1) * hop_at(rate)
 }
 /// Hop between periodograms in samples: one symbol. [`HOP`] is the mode-B length at 48 kHz.
+///
+/// Scaled the same way as [`fft_len_at`] (120 kHz is 2.5 × 48 kHz, not 2 ×).
 fn hop_at(rate: WorkingRate) -> usize {
-    HOP * (rate.hz() as usize / SAMPLE_RATE as usize).max(1)
+    HOP * rate.hz() as usize / SAMPLE_RATE as usize
 }
 /// Noise-floor smoother (IIR over frequency).
 const LAMBDA_FLOOR: Real = 0.87;
@@ -64,6 +72,10 @@ const MIN_BAND_RATIO: Real = 1.5;
 const CREST: Real = 0.9;
 /// A band narrower than this many bins is noise, not a signal.
 const MIN_BAND_BINS: usize = 8;
+/// Weakest quarter of the mode E band, relative to its strongest, for the band to count
+/// as filling the 94 kHz window (see [`FreqAcquisition::detect_plateau`]). A DRM30 signal
+/// inside the window leaves its outer quarters on the noise floor.
+const QUARTER_FILL: Real = 0.25;
 
 
 /// Successful acquisition.
@@ -251,8 +263,9 @@ impl FreqAcquisition {
         // Parseval: Σ|X|² = N·Σ|x·w|².
         let power = psd.iter().sum::<Real>() / (n as Real * self.window_energy);
         // Above 48 kHz, also look for a mode E plateau. It is a much stronger feature than
-        // the pilot triplet, and it cannot be mistaken for a DRM30 signal (which would have
-        // to be 95 kHz wide at this rate, where the widest DRM30 band is 20 kHz).
+        // the pilot triplet, so it is tried first; a DRM30 signal is kept out not because
+        // it is narrow but because it leaves the window's outer quarters on the noise
+        // floor (see `detect_plateau`).
         if let Some(a) = self.detect_plateau(&psd, power) {
             return Some(a);
         }
@@ -283,6 +296,15 @@ impl FreqAcquisition {
     /// This only runs on the **unconjugated** spectrum: mirroring swaps the two edges, and
     /// a symmetric window cannot tell that a mirrored plateau is mirrored, so an inverted
     /// mode E signal is not found here (the pinned path and `flip` cover it).
+    ///
+    /// The window ratio alone does not make a mode E band. Any strong DRM30 signal inside
+    /// the 94 kHz window raises the window's mean above its surroundings too — at 40 dB SNR
+    /// a 10 kHz mode B signal by a factor of millions. What separates the two is that mode E
+    /// fills the window: the four quarters centred on the carrier carry comparable mean
+    /// power, while a DRM30 signal leaves the outer quarters on the noise floor (see
+    /// [`Self::band_quarters`]). Without that check such a signal was acquired as mode E,
+    /// with the carrier from the band edge instead of the pilots, and an inverted spectrum
+    /// was never tried inverted — the receiver then decoded nothing (FAC ok 0).
     fn detect_plateau(&self, psd: &[Real], power: Real) -> Option<Acquisition> {
         let n = psd.len();
         if self.rate == WorkingRate::R48 {
@@ -359,8 +381,51 @@ impl FreqAcquisition {
         if dc < self.search.min_hz || dc > self.search.max_hz {
             return None;
         }
+        // The window ratio alone does not make a mode E band: a DRM30 signal inside the
+        // 94 kHz window lifts the mean of the whole window above the noise outside it
+        // too (at 40 dB SNR by a factor of millions). It does not *fill* the window
+        // though — it occupies at most 20 kHz of it. Require the four quarters of the
+        // window centred on the estimated carrier to carry comparable mean power; for a
+        // DRM30 signal the outer quarters hold nothing but the noise floor. Without this
+        // a strong DRM30 signal in a wide I/Q stream was taken for mode E and handed a
+        // carrier offset from `edge_centre` (wrong for narrow occupancies) and never the
+        // inverted orientation the pilot search would have found.
+        let quarters = self.band_quarters(psd, center_bin, w);
+        let qmax = quarters.iter().copied().fold(0.0 as Real, Real::max);
+        let qmin = quarters.iter().copied().fold(Real::INFINITY, Real::min);
+        if qmax <= 0.0 || qmin < QUARTER_FILL * qmax {
+            return None;
+        }
         let score = inside_at(best_start) / w as Real;
         Some(Acquisition { dc_hz: dc, inverted: false, score, power })
+    }
+
+    /// Mean power in the four quarters of the `w`-bin window centred on `center_bin`.
+    ///
+    /// A mode E band has 213 carriers at equal power across its whole 94.2 kHz, so its
+    /// quarters differ only by the noise (the reference recordings measure a weakest-to-
+    /// strongest ratio of 0.97–0.99). A DRM30 band of 4.5–20 kHz fits into two adjacent
+    /// quarters at most, and they are each half noise anyway; the outer quarters are noise.
+    fn band_quarters(&self, psd: &[Real], center_bin: Real, w: usize) -> [Real; 4] {
+        let n = psd.len();
+        let mut means = [0.0 as Real; 4];
+        if w < 4 || w > n {
+            return means;
+        }
+        let start = (center_bin - w as Real / 2.0).round().clamp(0.0, (n - w) as Real) as usize;
+        let mut sums = [0.0 as Real; 4];
+        let mut counts = [0usize; 4];
+        for (i, &p) in psd[start..start + w].iter().enumerate() {
+            let q = i * 4 / w;
+            sums[q] += p;
+            counts[q] += 1;
+        }
+        for (q, mean) in means.iter_mut().enumerate() {
+            if counts[q] > 0 {
+                *mean = sums[q] / counts[q] as Real;
+            }
+        }
+        means
     }
 
     /// The band's centre from its two edges, as a fractional bin index into `psd`.
@@ -485,6 +550,65 @@ mod tests {
             let c = acq.edge_centre(&psd, lo, hi, bin).expect("the band edges");
             let est = (c - half as Real) * bin;
             assert!((est - centre).abs() < 10.0, "band at {centre}: got {est:.1} Hz");
+        }
+    }
+
+    /// Regression: a strong DRM30 band inside the mode E window has a window ratio far
+    /// above the threshold (its quarters read [0.0005, 2500, 2500, 0.0005] in real
+    /// spectra, i.e. the inner two hold the whole signal) — but it does not fill the
+    /// window, so `detect_plateau` must not claim it. In the receiver that claim acquired a
+    /// 192 kHz I/Q DRM30 signal at the band edge's idea of its carrier (20 kHz became
+    /// 22.17 kHz for SO 0) and never tried the inverted spectrum: FAC ok 0.
+    #[test]
+    fn a_drm30_band_does_not_fill_the_mode_e_window() {
+        let rate = WorkingRate::R192;
+        let n = fft_len_at(rate);
+        let acq = FreqAcquisition::new_at(false, true, rate);
+        for (centre, width) in [
+            (20_000.0, 10_000.0),
+            (20_000.0, 20_000.0),
+            (20_000.0, 4_500.0),
+            (0.0, 10_000.0),
+            (-15_000.0, 18_000.0),
+        ] {
+            let psd = band_psd(n, rate, centre, width, 250.0);
+            let got = acq.detect_plateau(&psd, 1.0);
+            assert!(
+                got.is_none(),
+                "a {width} Hz DRM30 band at {centre} Hz was taken for mode E: {got:?}"
+            );
+        }
+        // The thing it is looking for still passes: a mode E band fills the window.
+        for centre in [0.0, 20_000.0, -15_500.0] {
+            let psd = band_psd(n, rate, centre, 94_700.0, 250.0);
+            let a = acq.detect_plateau(&psd, 1.0).expect("the mode E band");
+            assert!((a.dc_hz - centre).abs() < 10.0, "band at {centre}: got {:.1} Hz", a.dc_hz);
+        }
+    }
+
+    /// Regression: the analysis geometry must scale with every working rate. 120 kHz is
+    /// 2.5 × 48 kHz, and scaling the FFT length (and the hop) by the integer quotient gave
+    /// 2 × — a 12288-point FFT at 120 kHz, a 9.77 Hz bin, and a pilot search looking in
+    /// `[96, 288, 384]` bins for pilots that were now at 76.8, 230.4 and 307.2: no DRM30
+    /// signal was ever acquired at 120 kHz by the pilots. The wrong plateau claim used to
+    /// hide that for I/Q streams; with it gone, 120 kHz simply decoded nothing.
+    #[test]
+    fn the_analysis_geometry_scales_with_every_rate() {
+        let span_48 = analysis_span_at(WorkingRate::R48) as Real / f64::from(SAMPLE_RATE);
+        for rate in WorkingRate::ALL {
+            let fs = f64::from(rate.hz());
+            let bin = fs / fft_len_at(rate) as Real;
+            assert!((bin - 7.8125).abs() < 1e-9, "{rate}: {bin} Hz a bin");
+            // The pilots sit 750, 2250 and 3000 Hz above DC: in fixed bins only if the bin is.
+            let pilot = |b: usize| b as Real * bin;
+            assert!((pilot(PILOT_BINS[0]) - 750.0).abs() < 1e-9, "{rate}");
+            assert!((pilot(PILOT_BINS[1]) - 2250.0).abs() < 1e-9, "{rate}");
+            assert!((pilot(PILOT_BINS[2]) - 3000.0).abs() < 1e-9, "{rate}");
+            let span = analysis_span_at(rate) as Real / fs;
+            assert!(
+                (span - span_48).abs() < 1e-9,
+                "{rate}: the analysis spans {span} s instead of {span_48} s"
+            );
         }
     }
 }

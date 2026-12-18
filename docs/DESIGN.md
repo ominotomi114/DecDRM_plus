@@ -1043,6 +1043,56 @@ needs 120 or 192 kHz; the input is resampled to whatever the receiver is configu
      every mode. Verified the other way round as well: with the floor removed the lead-in test
      fails at 0.5 s with `detected [E, A]`, and passes with it.
 
+     **DRM30 at high sample rates: three more faults** (2026-12-18). A report that DRM30
+     "often doesn't work right" above 48 kHz, chased with an unpinned loopback probe
+     (`examples/rates_probe.rs`: rate, mode, carrier offset, SNR, real / I/Q / swapped I/Q,
+     a noise lead-in before the signal) turned up three separate causes:
+
+     - *The mode E plateau detector claimed strong DRM30 bands.* `detect_plateau` is tried
+       before the pilot search above 48 kHz, and a DRM30 signal in a wide I/Q stream lifts
+       the mean of the 94 kHz window far above the noise outside it even though the band is
+       narrow (a factor of millions at 40 dB SNR). The carrier then came from
+       `edge_centre` — 20 kHz reported as 22.17 kHz for SO 0 — and the inverted orientation
+       was never tried, so nothing decoded (FAC ok 0). `detect_plateau` now also requires
+       the four quarters of the window centred on the band to carry comparable power
+       (`band_quarters`, `QUARTER_FILL` = 0.25 of the strongest quarter): mode E fills the
+       window (weakest/strongest quarter 0.968–0.989 on the reference recordings), a DRM30
+       band leaves the outer quarters on the noise floor. Unit test
+       `freqacq::tests::a_drm30_band_does_not_fill_the_mode_e_window`; integration test
+       `modes_at_rates::a_strong_drm30_signal_is_not_a_drm_plus_plateau` (192 kHz, mode B
+       SO 3 at 20 kHz offset straight and swapped, B SO 0, A SO 3: FAC ≥ 8 and SDC ≥ 1).
+     - *The 120 kHz FFT geometry was scaled by an integer quotient.* `fft_len_at` and
+       `hop_at` multiplied 48 kHz's values by `rate / 48000` — 120 000 / 48 000 = 2 — so the
+       120 kHz FFT was 12288 long (9.77 Hz bin) instead of 15360 (7.8125 Hz). The pilot
+       search looks at fixed bins (96, 288, 384 = 750, 2250, 3000 Hz at 7.8125 Hz a bin);
+       at 120 kHz they landed at 76.8, 230.4, 307.2 and the pilot detector found nothing
+       there at all — the misplaced plateau claim above was what "made" I/Q appear to work.
+       Multiply before dividing. Unit test
+       `freqacq::tests::the_analysis_geometry_scales_with_every_rate`: one bin is 7.8125 Hz
+       at every rate, the three pilot bins are the pilots, and the analysis spans 0.448 s
+       at every rate.
+     - *The pilot frequency tracking ran on the pre-signal lead-in.* `FreqAcquisition`
+       hands over its ~0.45 s analysis window, which may begin in the noise before the
+       signal: time sync emits symbol windows on that noise, `FrameSync` "locks" on it with
+       a correlation of ~8e-3 (a real lock reads 1.6e-2–3.5e-2), and the pilot-based
+       frequency tracking takes the provisional mode's "continuous pilots" — noise or data
+       cells — for pilots, with random ±10–17 Hz corrections per symbol. Measured without a
+       reset: 96 kHz mode B (the provisional mode itself), SO 0, I/Q, 0.8 s of noise lead —
+       the mixer was +65 Hz off by the first real symbol and the run gave FAC 0 bad 1; at
+       192 kHz the provisional mode B pulled mode A 40 Hz off (3–17 Hz a symbol, random
+       signs). When time sync reports `ModeDetected` — the first moment the signal is known
+       to be there — `Receiver::feed_baseband` now restarts the tracking from the frequency
+       acquisition's estimate (`track_hz = 0`, fresh chain), **whether the mode changed or
+       not**: the mode-change-only reset was not enough because the default provisional mode
+       B never fires a change. Regression test
+       `modes_at_rates::a_noisy_lead_in_does_not_steer_the_frequency_tracking` (96 kHz, mode
+       B SO 0, 0.8 s lead, 2 s: FAC 2 after the fix, FAC 0 before it).
+
+     After the fixes: all 83 sweep points of 192 kHz mode A (SO 3, I/Q, leads 0–2.0 s in
+     0.05 s steps) and 96 kHz mode B (SO 0, real and I/Q, leads 0–2.0 s in 0.1 s steps)
+     decode; the 96/120/192 kHz × A–D matrix passes in all 72 configurations the probe can
+     build (54 I/Q and 18 real; no bad FAC). `examples/rates_probe.rs` is the probe itself.
+
   The `TimeWiener` `params(E)` filter length/Doppler pair and `freq_wiener_len(E)` were
   **placeholders** copied from mode C/D. They are tuned now (2026-11-02): **mode E is
   (3 pilots, σ = 12 Hz)** and the frequency length stays 13, which a 7–15 tap sweep could not

@@ -781,12 +781,26 @@ impl Receiver {
             for ev in sync_events {
                 let TimeSyncEvent::ModeDetected { mode, .. } = ev;
                 self.events.push(ReceiverEvent::ModeDetected(mode));
-                if mode != self.mode || self.chain.is_none() {
+                let fresh = mode != self.mode || self.chain.is_none();
+                // Before this event the samples the chain demodulated can be pre-signal
+                // noise (the frequency search hands over its analysis window, which starts
+                // in the lead-in), and the mode is still the provisional one: the default
+                // mode B, or the mode of a wrong guess. The pilot-based frequency tracking
+                // runs on that anyway — its "continuous pilots" are data cells or noise —
+                // and the corrections it makes are random. Measured at 96 kHz: noise
+                // symbols drove the mixer +65 Hz off; at 192 kHz a provisional mode B
+                // pulled mode A 40 Hz off (3-17 Hz per symbol, in random directions). Once
+                // the real symbols arrived the pilots no longer correlated and no FAC
+                // ever decoded. ModeDetected is the first moment the receiver knows the
+                // signal is there, so restart the tracking from the frequency
+                // acquisition's estimate, whether the mode differs or not.
+                self.track_hz = 0.0;
+                self.chain = None;
+                self.symbols_without_fac = 0;
+                if fresh {
                     self.mode = mode;
                     self.timesync.configure(mode);
-                    self.chain = None;
                 }
-                self.symbols_without_fac = 0;
             }
             self.mixed = mixed;
             loop {
