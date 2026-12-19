@@ -13,7 +13,8 @@
 //!    them into real IF or I/Q samples, and the file and sound card get them.
 //!
 //! Before a frame, Journaline page files that have changed are loaded again (see
-//! [`Station::reload_journaline`]).
+//! [`Station::reload_journaline`]). Slideshow folders are read again at the start of
+//! every carousel cycle, so images can be changed while transmitting.
 
 use crate::audio::{AudioChain, AudioCounters};
 use crate::config::{AppKind, StationConfig};
@@ -34,8 +35,8 @@ use decdrm_core::tx::output::OutputStage;
 use decdrm_data::DataEncoder;
 use decdrm_io::FileWriter;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Status of a running station, for user interfaces (see [`Station::status`]).
@@ -218,8 +219,19 @@ pub struct Station {
     device: Option<DeviceSink>,
     /// (Short Id, chain) of every audio service.
     audio: Vec<(usize, AudioChain)>,
+    /// DRM30 over FM: the analogue mono programme from the first audio service.
+    fm: Option<crate::fm::FmAudio>,
+    /// Short Id of the audio service whose PCM feeds `fm`.
+    fm_service: Option<usize>,
+    /// The analogue programme for the frame being emitted, at 192 kHz mono.
+    fm_analog: Vec<f32>,
+    /// Output samples the analogue mix clipped since the start.
+    fm_clipped: u64,
     data: Vec<DataStream>,
     journaline: Vec<JournalineApp>,
+    /// Logs shared with sources that reload while transmitting (slideshow folders):
+    /// the service's name and the shared lines until [`Self::take_log`].
+    source_logs: Vec<(String, Arc<Mutex<Vec<String>>>)>,
     /// The station's own log lines (Journaline reloads) until [`Self::take_log`].
     log: Vec<String>,
     sdc: SdcScheduler,
@@ -286,8 +298,28 @@ impl Station {
                 audio.push((i, AudioChain::new(&cfg, i, a, lengths, &stop)?));
             }
         }
+        // DRM30 over FM: the analogue programme comes from the primary (first) audio
+        // service and is delayed by the transmission delay of ES 201 980 Annex R
+        // (Table R.1) — 3000 ms for mode A long interleaving — plus the output filter.
+        let (fm, fm_service) = if plan.drm30_over_fm {
+            let (index, chain) = audio
+                .iter()
+                .min_by_key(|(i, _)| *i)
+                .ok_or_else(|| StationError::config("DRM30 over FM needs an audio service for the analogue mono programme"))?;
+            let delay = (crate::fm::analogue_delay_seconds(plan.layout.mode, plan.tx.interleaving)
+                * f64::from(plan.output.working_rate.hz()))
+            .round() as usize
+                + output.latency();
+            let fm =
+                crate::fm::FmAudio::new(chain.plan.input_rate, chain.plan.input_channels, cfg.output.preemphasis_us, cfg.output.fm_gain_db, delay)
+                    .map_err(StationError::config)?;
+            (Some(fm), Some(*index))
+        } else {
+            (None, None)
+        };
         let mut data = Vec::new();
         let mut journaline = Vec::new();
+        let mut source_logs = Vec::new();
         for st in &plan.streams {
             let StreamContent::Data { packet_len, apps } = &st.content else { continue };
             let mut list = Vec::new();
@@ -295,14 +327,17 @@ impl Station {
                 let service = &cfg.services[r.service];
                 let app = service.applications().nth(r.index).expect("valid application index");
                 let scope = if app.kind == AppKind::Epg { cfg.epg_scope(r.service) } else { service.id };
-                let (source, watch) = crate::data::build_source(&cfg, app, scope).map_err(|message| StationError::Data {
+                let built = crate::data::build_source(&cfg, app, scope).map_err(|message| StationError::Data {
                     what: format!("{} of {}", app.kind, names[r.service]),
                     message,
                 })?;
-                if let Some(watch) = watch {
+                if let Some(watch) = built.journaline {
                     journaline.push(JournalineApp { service: names[r.service].clone(), stream: st.id, packet_id: r.packet_id, watch });
                 }
-                list.push((app, r.packet_id, source));
+                if let Some(log) = built.log {
+                    source_logs.push((names[r.service].clone(), log));
+                }
+                list.push((app, r.packet_id, built.source));
             }
             let encoder = crate::data::stream_encoder(*packet_len, list)
                 .map_err(|message| StationError::Data { what: format!("stream {}", st.id), message })?;
@@ -372,8 +407,13 @@ impl Station {
             file,
             device,
             audio,
+            fm,
+            fm_service,
+            fm_analog: Vec::new(),
+            fm_clipped: 0,
             data,
             journaline,
+            source_logs,
             log: Vec::new(),
             sdc,
             fac,
@@ -429,6 +469,10 @@ impl Station {
         }
         for (service, chain) in &mut self.audio {
             lines.extend(chain.take_log().into_iter().map(|l| format!("{}: {l}", self.names[*service])));
+        }
+        for (service, log) in &self.source_logs {
+            let pending: Vec<String> = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));
+            lines.extend(pending.into_iter().map(|l| format!("{service}: {l}")));
         }
         lines
     }
@@ -508,6 +552,11 @@ impl Station {
         let mut frames: Vec<Vec<u8>> = vec![Vec::new(); self.plan.streams.len()];
         for (service, chain) in &mut self.audio {
             frames[usize::from(chain.plan.stream)] = chain.next_logical_frame(&self.names[*service])?;
+            if self.fm_service == Some(*service)
+                && let Some(fm) = self.fm.as_mut()
+            {
+                fm.push(chain.pcm());
+            }
         }
         for d in &mut self.data {
             frames[d.stream] = d.encoder.next_frame(d.len);
@@ -592,6 +641,21 @@ impl Station {
         };
         self.samples.clear();
         self.output.process(signal, &mut self.samples);
+        if self.fm.is_some() {
+            let mut analog = std::mem::take(&mut self.fm_analog);
+            let n = self.samples.len();
+            if let Some(fm) = self.fm.as_mut() {
+                fm.take(&mut analog, n);
+            }
+            for (s, a) in self.samples.iter_mut().zip(analog.iter()) {
+                let v = *s + *a;
+                if !(-1.0..=1.0).contains(&v) {
+                    self.fm_clipped += 1;
+                }
+                *s = v.clamp(-1.0, 1.0);
+            }
+            self.fm_analog = analog;
+        }
         self.apply_clock();
         self.write_outputs()?;
         self.status.frames += 1;
@@ -672,7 +736,7 @@ impl Station {
     fn update_status(&mut self) {
         let st = &mut self.status;
         st.seconds = st.frames as f64 * self.plan.frame_seconds();
-        st.clipped_samples = self.output.clipped_samples();
+        st.clipped_samples = self.output.clipped_samples() + self.fm_clipped;
         if st.clipped_samples > 0 && !self.clipped_warned {
             // Said once: the count in the status keeps growing, the advice does not need to.
             self.clipped_warned = true;
@@ -820,5 +884,57 @@ mod tests {
         assert_eq!(status.frames, 2);
         let bytes = std::fs::metadata(&wav).unwrap().len();
         assert!(bytes > 2 * 19_200 * 2, "{bytes} bytes");
+    }
+
+    /// The amplitude of a tone at `f` Hz in `samples` (a whole number of cycles).
+    fn tone_amplitude(samples: &[f32], f: f64, rate: f64) -> f64 {
+        let w = 2.0 * std::f64::consts::PI * f / rate;
+        let (c, mut s1, mut s2) = (2.0 * w.cos(), 0.0f64, 0.0f64);
+        for &v in samples {
+            let s0 = f64::from(v) + c * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        let power = s1 * s1 + s2 * s2 - c * s1 * s2;
+        (4.0 * power).sqrt() / samples.len() as f64
+    }
+
+    #[test]
+    fn drm30_over_fm_adds_the_analogue_programme_and_no_pilot() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"
+            [channel]
+            mode = "A"
+            occupancy = 5
+            working_sample_rate = "192kHz"
+            drm30_over_fm = true
+            [output]
+            file = "dof.wav"
+            [time]
+            start = "2026-09-29T18:00:00Z"
+            [[service]]
+            label = "Test Radio"
+            id = 0x123456
+            [service.audio]
+            codec = "he-aac"
+            input = { tone_hz = 1000.0 }
+        "#;
+        let mut cfg = StationConfig::from_toml_str(toml).unwrap();
+        cfg.base_dir = Some(dir.path().to_path_buf());
+        let plan = cfg.validate().unwrap_or_else(|e| panic!("{e}"));
+        let mut station = Station::with_plan(cfg, plan).unwrap();
+        // ES 201 980 Table R.1 delays the analogue programme by 3000 ms (plus the
+        // output filter): it starts 0.2 s before the end of the eighth mode A frame.
+        let mut frame = Vec::new();
+        for _ in 0..8 {
+            frame = station.transmit_frame().unwrap().to_vec();
+        }
+        assert_eq!(frame.len(), 76_800, "one mode A frame of a 192 kHz real output");
+        let tone = tone_amplitude(&frame, 1000.0, 192_000.0);
+        let pilot = tone_amplitude(&frame, 19_000.0, 192_000.0);
+        assert!(tone > 0.02, "the 1 kHz mono programme is there: amplitude {tone}");
+        assert!(pilot < tone * 0.01, "no 19 kHz pilot: {pilot} against {tone}");
+        let status = station.finish().unwrap();
+        assert_eq!(status.frames, 8);
     }
 }

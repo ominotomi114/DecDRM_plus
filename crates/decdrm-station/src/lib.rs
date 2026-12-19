@@ -43,6 +43,7 @@ mod data;
 mod error;
 mod feeds;
 mod fac;
+pub mod fm;
 pub mod mdi;
 mod modulator;
 pub mod plan;

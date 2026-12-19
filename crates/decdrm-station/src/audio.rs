@@ -987,8 +987,14 @@ pub(crate) struct AudioChain {
     source: Box<dyn AudioSource>,
     encoder: Encoder,
     text: Option<TextMessageEncoder>,
-    /// The configured text messages.
+    /// The inline `text` messages.
+    inline_messages: Vec<String>,
+    /// The configured text messages: the inline ones, then those of the text file.
     messages: Vec<String>,
+    /// `text_file`, resolved against the station file; read again at every cycle start.
+    text_file: Option<PathBuf>,
+    /// The chain's own log lines (text file reloads).
+    log: Vec<String>,
     /// Send the source's titles as text messages (`stream_titles`).
     titles: bool,
     /// The title currently in the text message cycle.
@@ -1003,6 +1009,35 @@ pub(crate) struct AudioChain {
 
 fn to_db(v: f32) -> f32 {
     20.0 * v.max(1e-10).log10()
+}
+
+/// Messages of a text file: one message per paragraph, the paragraphs separated by a
+/// blank line (`\n\n`); line breaks inside a paragraph are kept.
+pub(crate) fn parse_text_messages(content: &str) -> Vec<String> {
+    let mut messages = Vec::new();
+    let mut lines: Vec<&str> = Vec::new();
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            if !lines.is_empty() {
+                let message = lines.join("\n");
+                let message = message.trim();
+                if !message.is_empty() {
+                    messages.push(message.to_string());
+                }
+                lines.clear();
+            }
+        } else {
+            lines.push(line.trim_end());
+        }
+    }
+    if !lines.is_empty() {
+        let message = lines.join("\n");
+        let message = message.trim();
+        if !message.is_empty() {
+            messages.push(message.to_string());
+        }
+    }
+    messages
 }
 
 impl AudioChain {
@@ -1021,7 +1056,16 @@ impl AudioChain {
             _ => AacEncoder::new(plan, stream).map(Encoder::Aac),
         }
         .map_err(|source| StationError::Codec { service: name, source })?;
-        let messages: Vec<String> = settings.text.iter().filter(|m| !m.is_empty()).cloned().collect();
+        let inline_messages: Vec<String> = settings.text.iter().filter(|m| !m.is_empty()).cloned().collect();
+        let text_file = settings.text_file.as_ref().map(|p| cfg.resolve(p));
+        let mut messages = inline_messages.clone();
+        let mut log = Vec::new();
+        if let Some(path) = &text_file {
+            match std::fs::read_to_string(path) {
+                Ok(content) => messages.extend(parse_text_messages(&content)),
+                Err(e) => log.push(format!("text file {}: {e}", path.display())),
+            }
+        }
         let text = plan.text.then(|| {
             let mut t = TextMessageEncoder::new();
             for m in &messages {
@@ -1034,7 +1078,10 @@ impl AudioChain {
             source,
             encoder,
             text,
+            inline_messages,
             messages,
+            text_file,
+            log,
             titles: settings.input.sends_titles(),
             title: None,
             stream_len: stream.total(),
@@ -1138,17 +1185,60 @@ impl AudioChain {
     /// Add the next text message piece and pad the part to the stream length: what the
     /// multiplex takes as one logical frame.
     fn finish_logical_frame(&mut self, mut lf: Vec<u8>) -> Vec<u8> {
-        if let Some(t) = self.text.as_mut() {
+        let wrapped = if let Some(t) = self.text.as_mut() {
             lf.resize(self.stream_len, 0);
-            insert_text_message(&mut lf, t.next_piece());
+            let (piece, wrapped) = t.next_piece_with_cycle();
+            insert_text_message(&mut lf, piece);
+            wrapped
+        } else {
+            false
+        };
+        // A wrap means the next piece starts the first message again: the moment to
+        // pick up an edited text file, before that first message goes out.
+        if wrapped {
+            self.reload_text_file();
         }
         debug_assert_eq!(lf.len(), self.stream_len);
         lf
     }
 
+    /// Re-read `text_file` at a cycle boundary; when its messages changed, the cycle
+    /// just starting carries the new text.
+    fn reload_text_file(&mut self) {
+        let Some(path) = self.text_file.clone() else { return };
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e) => {
+                let line = format!("text file {}: {e}", path.display());
+                if !self.log.contains(&line) {
+                    self.log.push(line);
+                }
+                return;
+            }
+        };
+        let mut messages = self.inline_messages.clone();
+        messages.extend(parse_text_messages(&content));
+        if messages == self.messages {
+            return;
+        }
+        let count = messages.len();
+        self.messages = messages;
+        if let Some(t) = self.text.as_mut() {
+            let cycle: Vec<&str> = self.title.iter().chain(&self.messages).map(String::as_str).collect();
+            t.replace_messages_after_wrap(&cycle);
+        }
+        self.log.push(format!("text file {}: {count} message(s) loaded", path.display()));
+    }
+
     /// Whether the input is a non-looping file that has ended.
     pub fn input_finished(&self) -> bool {
         self.source.finished()
+    }
+
+    /// The PCM of the super frame just encoded: interleaved, at the plan's input rate and
+    /// channel count. For the analogue programme of a DRM30-over-FM station.
+    pub(crate) fn pcm(&self) -> &[f32] {
+        &self.pcm
     }
 
     /// Whether the input ends by itself.
@@ -1168,7 +1258,9 @@ impl AudioChain {
 
     /// The input's log lines since the last call.
     pub fn take_log(&mut self) -> Vec<String> {
-        self.source.take_log()
+        let mut lines = std::mem::take(&mut self.log);
+        lines.extend(self.source.take_log());
+        lines
     }
 }
 

@@ -3,7 +3,7 @@
 //! remote control (RCI).
 
 use crate::settings::{ChannelChoice, ReceiverMode, Settings, SignalFormat, SourceKind};
-use decdrm_core::params::{RobustnessMode, WorkingRate};
+use decdrm_core::params::{ChannelLayout, WorkingRate};
 use eframe::egui::{self, ComboBox, RichText, Ui};
 use std::path::Path;
 
@@ -193,19 +193,62 @@ pub fn show(
             }
             // The DC offset only matters for a *pinned* receiver: an unpinned one searches
             // for the carrier, and pinning is the only reason to say where it is.
-            if settings.receiver_mode != ReceiverMode::Auto {
-                ui.add(
-                    egui::DragValue::new(&mut settings.dc_hz)
-                        .speed(50.0)
-                        .range(-96_000.0..=96_000.0)
-                        .suffix(" Hz"),
-                )
-                .on_hover_text(concat!(
-                    "DC carrier frequency of the input. A pinned receiver does not search for ",
-                    "the signal, so a DRM+ recording whose carrier is off centre (the ",
-                    "reference recordings carry +20 kHz) needs it — within a few tens of Hz ",
-                    "is enough, the guard interval corrects the rest."
-                ));
+            if let Some(hz) = settings.receiver_mode.fixed_dc_hz() {
+                // DRM30 over FM is defined with its mode A signal at 33 kHz in a 192 kHz
+                // FM multiplex: the carrier is not a tuning choice.
+                settings.dc_hz = hz;
+                ui.label(RichText::new(format!("DC {:.0} kHz (fixed for DRM30 over FM)", hz / 1000.0)))
+                    .on_hover_text("The DRM signal replaces the FM stereo sub-carriers: its carriers span 28.4–47.6 kHz, the FM mono programme stays below 15 kHz and the 19 kHz pilot is not there");
+            } else if settings.receiver_mode != ReceiverMode::Auto {
+                match settings.dc_range_hz() {
+                    Some((min, max)) => {
+                        // Keep the value usable: a rate or format change can leave a DC
+                        // carrier from before outside the band the receiver now has room for.
+                        if !(min..=max).contains(&settings.dc_hz) {
+                            settings.dc_hz = settings
+                                .pinned_layout()
+                                .and_then(|l| {
+                                    l.suggested_dc_hz(
+                                        settings.working_rate(),
+                                        settings.receiver_real_input(),
+                                    )
+                                })
+                                .unwrap_or(min);
+                        }
+                        let (lo, hi) = settings.pinned_layout().map_or((0.0, 0.0), ChannelLayout::span_hz);
+                        ui.add(
+                            egui::DragValue::new(&mut settings.dc_hz)
+                                .speed(50.0)
+                                .range(min..=max)
+                                .suffix(" Hz"),
+                        )
+                        .on_hover_text(format!(
+                            "DC carrier frequency of the input. A pinned receiver does not search \
+                             for the signal, so a DRM+ recording whose carrier is off centre (the \
+                             reference recordings carry +20 kHz) needs it — within a few tens of Hz \
+                             is enough, the guard interval corrects the rest.\n\
+                             The carriers span {:.1} to {:.1} kHz from this carrier; with the \
+                             selected rate and input format it may sit at {:.0} … {:.0} Hz.",
+                            lo / 1000.0,
+                            hi / 1000.0,
+                            min,
+                            max
+                        ));
+                    }
+                    None => {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            "this mode does not fit the selected rate and input format",
+                        )
+                        .on_hover_text(format!(
+                            "The pinned mode's signal is wider than the band a {} kHz{} input \
+                             carries. Raise the working rate (192 kHz for a real input) or \
+                             switch to I/Q.",
+                            settings.working_rate_hz / 1000,
+                            if settings.receiver_real_input() { ", real" } else { ", I/Q" }
+                        ));
+                    }
+                }
             }
             ui.separator();
             ui.checkbox(&mut settings.play_audio, "Audio").on_hover_text("Play the decoded audio.");
@@ -482,6 +525,11 @@ fn output_picker(ui: &mut Ui, settings: &mut Settings, devices: &mut DeviceLists
 /// The receiver's working sample rate. It is what the OFDM demodulation runs at, and the
 /// input is resampled to it; modes A–D live at 48 kHz, mode E (DRM+) needs 120 kHz or more.
 fn rate_picker(ui: &mut Ui, settings: &mut Settings) {
+    if settings.receiver_mode == ReceiverMode::Drm30OverFm {
+        ui.label(RichText::new("192 kHz (fixed for DRM30 over FM)").weak())
+            .on_hover_text("DRM30 over FM is one fixed arrangement: a mode A / 20 kHz DRM signal at 33 kHz in a 192 kHz FM multiplex");
+        return;
+    }
     ComboBox::from_id_salt("working_rate")
         .selected_text(format!("{} kHz", settings.working_rate_hz / 1000))
         .show_ui(ui, |ui| {
@@ -519,11 +567,29 @@ fn mode_picker(ui: &mut Ui, settings: &mut Settings) {
             if choice != settings.receiver_mode {
                 settings.receiver_mode = choice;
                 // Mode E's carriers reach ±47.11 kHz, so 48 kHz cannot hold them: choosing
-                // DRM+ raises the rate to the lowest that fits (120 kHz) rather than leaving
-                // a receiver that could only decode noise. 192 kHz is also offered, with
-                // more margin around the 98 kHz signal.
-                if !settings.working_rate().allows(RobustnessMode::E) {
-                    settings.working_rate_hz = WorkingRate::R120.hz();
+                // DRM+ raises the rate to one that holds the whole signal in the selected
+                // input format — I/Q at 120 kHz is enough, a real input needs 192 kHz (it
+                // keeps the positive half band only) — rather than leaving a receiver that
+                // could only decode noise.
+                if let Some((mode, occupancy)) = choice.pinned() {
+                    let fits = settings.working_rate().allows(mode)
+                        && ChannelLayout::new(mode, occupancy)
+                            .and_then(|l| {
+                                l.dc_range_hz(
+                                    settings.working_rate(),
+                                    settings.receiver_real_input(),
+                                )
+                            })
+                            .is_some();
+                    if !fits {
+                        settings.working_rate_hz = WorkingRate::R192.hz();
+                    }
+                }
+                if choice == ReceiverMode::Drm30OverFm {
+                    // Its signal sits at a fixed 33 kHz in a 192 kHz FM multiplex; the
+                    // format's own band (real or I/Q) decides only how it is sampled.
+                    settings.working_rate_hz = decdrm_station::fm::DRM30_OVER_FM_RATE;
+                    settings.dc_hz = decdrm_station::fm::DRM30_OVER_FM_IF_HZ;
                 }
             }
         })
@@ -532,7 +598,8 @@ fn mode_picker(ui: &mut Ui, settings: &mut Settings) {
             "Robustness mode. Auto searches for the signal and reads the mode from it: DRM30 \
              modes A–D, and DRM+ (mode E) as well when the working rate is 120 or 192 kHz. \
              Mode E (DRM+) pinned skips that search and runs at DC, so the input has to sit on \
-             the DRM+ carrier centre; it needs the same rate.",
+             the DRM+ carrier centre; it needs the same rate. DRM30 over FM is the mode A / \
+             20 kHz signal at 33 kHz in a 192 kHz FM multiplex.",
         );
 }
 

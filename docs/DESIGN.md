@@ -8,7 +8,7 @@ and the milestone plan. Keep the milestone checklist current.
 
 | Topic | Decision |
 |---|---|
-| Standard scope | DRM30 robustness modes **A, B, C, D**; all spectrum occupancies (0–5, 4.5–20 kHz); 4/16/64-QAM; SM, HMsym, HMmix; short & long interleaving; all protection levels. **DRM+ (mode E)** added 2026-10-23: transmit and receive both work, including reception without pinning the mode — see the milestone at the end of this document. No analog AM/SSB/FM, no AMSS. |
+| Standard scope | DRM30 robustness modes **A, B, C, D**; all spectrum occupancies (0–5, 4.5–20 kHz); 4/16/64-QAM; SM, HMsym, HMmix; short & long interleaving; all protection levels. **DRM+ (mode E)** added 2026-10-23: transmit and receive both work, including reception without pinning the mode — see the milestone at the end of this document. The *DRM30 over FM* mode (2026-12-19) adds a 15 kHz mono FM programme beside a mode A signal. No other analog AM/SSB/FM, no AMSS. |
 | Purpose | Personal / hobby. |
 | Relationship to Dream | Spec-first idiomatic Rust, freely translating Dream's proven algorithms (sync, Wiener channel estimation, MLC decoding). Licence therefore **GPL-2.0-or-later**. Reference: Dream `branches/dream-mjf` r1548. |
 | Receiver performance | Match or beat Dream on weak/fading signals (Wiener channel estimation, soft-decision Viterbi, iterative MLC, sample-rate-offset tracking). |
@@ -1550,6 +1550,62 @@ needs 120 or 192 kHz; the input is resampled to whatever the receiver is configu
   (2- …)" pairs with "Динамики (2- …)"; "CABLE-A Input" pairs with "CABLE-A Output
   (VB-Audio Cable A)"). For DRM+ at 192 kHz: use a cable that passes 0–48 kHz flat (or
   a 48 kHz-native pair if the signal fits), not the 192 kHz VB-Audio endpoints.
+
+- [x] **DC range, live text/slideshows and DRM30 over FM** (2026-12-19) — three requests
+  from the user: the DC-frequency setting should follow the signal's bandwidth and the
+  available band; text messages, MOT slideshows and Journaline should pick up changed
+  content while transmitting; and a *DRM30 over FM* mode that puts a 15 kHz mono
+  programme and a 20 kHz mode A DRM30 signal into one 192 kHz FM multiplex.
+
+  *DC range.* `ChannelLayout::span_hz` (the carrier extent relative to DC; the widths
+  quoted in `params`), `dc_range_hz(rate, real_input)` (where the DC carrier may sit so
+  the whole signal stays inside ±fs/2 for I/Q or 0…fs/2 for a real input) and
+  `suggested_dc_hz` (its centre, rounded to 100 Hz) are the receiver's counterparts of
+  the transmitter's helpers. `tx::output::accepted_if_range_hz_at` and
+  `accepted_iq_offset_range_hz_at` give the ranges the output stage really accepts at
+  any rate; `recommended_if_range_hz_at` now falls back to the accepted IF range when
+  the 1.5 kHz edge guard leaves no room (mode E at 192 kHz). The receiver GUI's DC field
+  is limited to the pinned mode's range at the selected working rate and input format
+  (with a hover showing the span), an old out-of-range value is clamped and the field
+  switches to the centre suggestion; a pinned mode whose signal does not fit the band
+  is refused by `Settings::engine_config` with the reason instead of silently never
+  acquiring. The transmitter form's IF and I/Q offset fields use the accepted ranges
+  of the chosen layout and rate rather than fixed 48 kHz / ±96 kHz limits, and mark a
+  layout that cannot fit at all.
+
+  *Live content.* A message text file (`text_file` on an audio service) is re-read at
+  the start of every text cycle: `TextMessageEncoder::next_piece_with_cycle` reports the
+  wrap and `replace_messages_after_wrap` swaps the messages in place, keeping the
+  toggle/segment sequence. The file is plain text, one message per paragraph (blank
+  lines are the `\n\n` separator), inline `text` messages come first; a changed file is
+  logged through `AudioChain::take_log`/`Station::take_log` and an unreadable one keeps
+  the previous messages. MOT slideshows reload at the start of a carousel pass:
+  `SlideShowFeeder::replace_from` → `MotEncoder::replace_objects` gives the new slides
+  fresh transport ids and continuity, so receivers accept them as new objects;
+  the station's `SlideshowFolder` compares the image stamps (name, length, mtime) at
+  the cycle boundary and swaps then, logging failures. Journaline already
+  reloaded a changed page file live through `JournalineWatch` (unchanged).
+  GUI: *Text file* row with a file chooser.
+
+  *DRM30 over FM.* `[channel] drm30_over_fm = true` + `mode = "A"`, `occupancy = 5`,
+  `working_sample_rate = "192kHz"`, real output at `if_hz = 33000`; protected by
+  validation (`plan::build` and the GUI `tx_form::repair_channel_for_mode`). The
+  multiplex is FM mono (0–15 kHz) plus the mode A SO5 carriers at 28.42–47.58 kHz
+  around the 33 kHz DC carrier; no 19 kHz pilot and no stereo subcarrier are generated.
+  `station::fm::FmAudio` takes the PCM of the primary (first) audio service after each
+  `AudioChain` read (mono downmix of `AudioChain::pcm`, resample to 192 kHz, bilinear
+  pre-emphasis with `[output] preemphasis_us` = 0/50/75, 15 kHz low-pass, level
+  `fm_gain_db`), delays it by the transmission delay of ES 201 980 Annex R, Table R.1
+  (3000 ms for mode A–D with long interleaving; 1400 ms short, 950 ms mode E) plus the
+  output filter's `latency()`, and
+  `Station::emit` adds it to the processed output, counting the samples that clip in
+  `StationStatus::clipped_samples`. The GUI has a *DRM30 over FM* entry in the mode
+  selector (available only at 192 kHz; it sets mode A, occupancy 5 and 192 kHz and
+  locks rate, bandwidth and real IF at 33 kHz), shows FM pre-emphasis and programme
+  level, hides the I/Q offset controls. The receiver has `ReceiverMode::Drm30OverFm`
+  (pins mode A SO5 at 192 kHz with the DC carrier fixed at 33 kHz); in that mode the
+  waterfall's *Fit to the DRM signal* is disabled so the whole FM multiplex stays in
+  view (the spectrum already spans the whole input band).
 
 ## Conventions
 

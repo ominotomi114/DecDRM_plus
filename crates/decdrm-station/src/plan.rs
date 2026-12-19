@@ -118,6 +118,10 @@ pub struct MultiplexPlan {
     /// A modulator (`[mdi]`): where the MDI comes from. The channel, streams and
     /// services above are placeholders until the MDI arrives.
     pub mdi: Option<String>,
+    /// DRM30 over FM: the multiplex also carries the analogue mono programme of the
+    /// first audio service (see [`crate::fm`]). `output` then has its IF pinned at
+    /// [`crate::fm::DRM30_OVER_FM_IF_HZ`] and a real format.
+    pub drm30_over_fm: bool,
 }
 
 /// One MSC stream.
@@ -673,6 +677,9 @@ fn build_mdi(cfg: &StationConfig, m: &crate::config::MdiSettings) -> Result<Mult
     }
     check_output(cfg, &mut p);
     check_rate(cfg, &mut p);
+    if cfg.channel.drm30_over_fm {
+        p.push("mdi: DRM30 over FM cannot be combined with [mdi] — the MDI brings its own multiplex".to_string());
+    }
     check_simulate(cfg, &mut p);
     p.finish()?;
     let tx = TxConfig::default();
@@ -692,6 +699,7 @@ fn build_mdi(cfg: &StationConfig, m: &crate::config::MdiSettings) -> Result<Mult
         services: Vec::new(),
         output: output_config(&cfg.output, None, cfg.channel.working_sample_rate.0),
         mdi: origin.map(|o| o.describe()),
+        drm30_over_fm: false,
     })
 }
 
@@ -761,7 +769,55 @@ fn build(cfg: &StationConfig) -> Result<MultiplexPlan> {
     // --- Output.
     check_output(cfg, &mut p);
     check_rate(cfg, &mut p);
-    let output = output_config(&cfg.output, layout, cfg.channel.working_sample_rate.0);
+    let mut output = output_config(&cfg.output, layout, cfg.channel.working_sample_rate.0);
+    if ch.drm30_over_fm {
+        // The channel checks below make sure this is really a mode A / 20 kHz / 192 kHz
+        // station; the analogue programme needs the real output at a fixed IF.
+        if ch.mode.0 != RobustnessMode::A {
+            p.push(format!(
+                "channel: DRM30 over FM carries a DRM30 mode A signal, not mode {} (`mode = \"A\"`)",
+                ch.mode
+            ));
+        }
+        if ch.occupancy != 5 {
+            p.push(format!(
+                "channel: DRM30 over FM uses the 20 kHz spectrum occupancy, not occupancy {} (`occupancy = 5`)",
+                ch.occupancy
+            ));
+        }
+        if ch.working_sample_rate.0 != WorkingRate::R192 {
+            p.push(format!(
+                "channel: DRM30 over FM needs the 192 kHz working sample rate (`working_sample_rate = \"192kHz\"`), not {} kHz",
+                ch.working_sample_rate.0.hz() / 1000
+            ));
+        }
+        if cfg.output.format != SignalFormat::Real {
+            p.push("output: DRM30 over FM needs a real output (`format = \"real\"`)".to_string());
+        }
+        if let Some(if_hz) = cfg.output.if_hz
+            && (if_hz - crate::fm::DRM30_OVER_FM_IF_HZ).abs() > 0.5
+        {
+            p.push(format!(
+                "output: DRM30 over FM puts the DRM carrier at a fixed 33 kHz; remove `if_hz` or set it to {}",
+                crate::fm::DRM30_OVER_FM_IF_HZ
+            ));
+        }
+        if !crate::fm::PREEMPHASIS_US.contains(&cfg.output.preemphasis_us) {
+            p.push(format!(
+                "output: preemphasis_us {} is not an FM pre-emphasis (use 0, 50 or 75 µs)",
+                cfg.output.preemphasis_us
+            ));
+        }
+        if !(-60.0..=20.0).contains(&cfg.output.fm_gain_db) {
+            p.push(format!("output: fm_gain_db {} is outside -60..20 dB", cfg.output.fm_gain_db));
+        }
+        if !cfg.services.iter().any(|s| s.audio.is_some()) {
+            p.push("channel: DRM30 over FM needs an audio service for the analogue mono programme".to_string());
+        }
+        if layout.is_some() {
+            output.format = OutputFormat::Real { if_hz: crate::fm::DRM30_OVER_FM_IF_HZ };
+        }
+    }
     if let Some(l) = layout
         && let Err(e) = OutputStage::new(l, output)
     {
@@ -1088,6 +1144,7 @@ fn build(cfg: &StationConfig) -> Result<MultiplexPlan> {
         services,
         output,
         mdi: None,
+        drm30_over_fm: ch.drm30_over_fm,
     };
 
     // --- SDC: every entity must fit next to the multiplex description.
@@ -1172,6 +1229,24 @@ fn check_audio(cfg: &StationConfig, name: &str, a: &crate::config::AudioSettings
                 t.len(),
                 decdrm_core::mux::text::MAX_MESSAGE_BYTES
             ));
+        }
+    }
+    if let Some(f) = &a.text_file {
+        let path = cfg.resolve(f);
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                for (k, t) in crate::audio::parse_text_messages(&content).iter().enumerate() {
+                    if t.len() > decdrm_core::mux::text::MAX_MESSAGE_BYTES {
+                        p.push(format!(
+                            "{name}: text file {} message {k} has {} bytes; the limit is {} bytes of UTF-8",
+                            path.display(),
+                            t.len(),
+                            decdrm_core::mux::text::MAX_MESSAGE_BYTES
+                        ));
+                    }
+                }
+            }
+            Err(e) => p.push(format!("{name}: text file {}: {e}", path.display())),
         }
     }
     let i = &a.input;
@@ -1331,7 +1406,7 @@ fn stream_requests(cfg: &StationConfig, p: &mut Problems) -> Vec<Request> {
 /// Whether the audio stream carries text messages: configured ones, or a web stream's
 /// titles (which may come at any time, so the text bytes are always reserved).
 fn has_text(a: &crate::config::AudioSettings) -> bool {
-    a.text.iter().any(|t| !t.is_empty()) || a.input.sends_titles()
+    a.text.iter().any(|t| !t.is_empty()) || a.text_file.is_some() || a.input.sends_titles()
 }
 
 /// Codec parameters of an audio service carried in `stream`.

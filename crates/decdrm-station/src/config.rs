@@ -172,6 +172,17 @@ pub struct ChannelSettings {
     /// encoder runs at). Omitted from the file when it is the 48 kHz default.
     #[serde(skip_serializing_if = "RateSetting::is_default")]
     pub working_sample_rate: RateSetting,
+    /// DRM30 over FM: an FM multiplex at 192 kHz, the analogue mono programme of the
+    /// primary audio service in 0–15 kHz and a DRM30 mode A signal in the 20 kHz slot at
+    /// 33 kHz (where FM stereo would be) — no 19 kHz pilot and no FM stereo subcarrier.
+    /// Requires `mode = "A"`, `occupancy = 5`, `working_sample_rate = "192kHz"` and a
+    /// real output (see [`crate::fm`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub drm30_over_fm: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl Default for ChannelSettings {
@@ -186,6 +197,7 @@ impl Default for ChannelSettings {
             protection_b: 1,
             protection_hierarchical: 0,
             working_sample_rate: RateSetting(WorkingRate::R48),
+            drm30_over_fm: false,
         }
     }
 }
@@ -242,6 +254,14 @@ pub struct OutputSettings {
     /// default and the better in-band trade) or `"tanh"` (smooth, wider-spectrum
     /// distortion, but ~11 dB worse MER for the same peak).
     pub papr_law: PaprLaw,
+    /// FM pre-emphasis of the analogue programme in DRM30 over FM mode, microseconds:
+    /// 50 (Europe, the default), 75 (the Americas) or 0 (off). It is applied to the
+    /// analogue mono audio in 0–15 kHz only; the DRM signal is never pre-emphasised.
+    pub preemphasis_us: f64,
+    /// Gain of the analogue mono programme in DRM30 over FM mode, dB. The default 0
+    /// mixes the programme at the level of its input; `level_dbfs` sets the RMS of the
+    /// DRM signal as usual. Lower it if the sum of the two clips.
+    pub fm_gain_db: f64,
 }
 
 impl Default for OutputSettings {
@@ -259,6 +279,8 @@ impl Default for OutputSettings {
             band_limit: true,
             papr_db: None,
             papr_law: PaprLaw::Clip,
+            preemphasis_us: crate::fm::DEFAULT_PREEMPHASIS_US,
+            fm_gain_db: 0.0,
         }
     }
 }
@@ -599,6 +621,12 @@ pub struct AudioSettings {
     /// Text messages (at most 128 bytes of UTF-8 each), sent one after the other.
     #[serde(default)]
     pub text: Vec<String>,
+    /// A text file to take messages from, re-read at the start of every message cycle:
+    /// blank lines separate the messages (so `\n\n` is the separator), one message per
+    /// paragraph. Edit the file while the station transmits and the next cycle carries
+    /// the new text. Messages here follow the inline `text` ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_file: Option<PathBuf>,
     /// Weight when several audio services split the remaining capacity.
     #[serde(default = "default_share")]
     pub share: f64,
@@ -638,6 +666,7 @@ impl AudioSettings {
             sbr_ratio: None,
             input,
             text: Vec::new(),
+            text_file: None,
             share: 1.0,
             part: Part::B,
             hierarchical: false,

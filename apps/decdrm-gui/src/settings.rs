@@ -9,7 +9,7 @@
 //! written by older versions still load after new fields are added (and unknown fields
 //! from newer versions are ignored).
 
-use decdrm_core::params::{RobustnessMode, SpectrumOccupancy, WorkingRate};
+use decdrm_core::params::{ChannelLayout, RobustnessMode, SpectrumOccupancy, WorkingRate};
 use decdrm_engine::{EngineConfig, InputFormat, InputSpec, RealChannel, ReceiverConfig};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -364,15 +364,21 @@ pub enum ReceiverMode {
     Auto,
     /// Pin mode E (DRM+); its occupancy is always 0.
     ModeE,
+    /// DRM30 over FM: the mode A DRM30 signal that shares a 192 kHz FM multiplex
+    /// output with a 15 kHz mono programme. Its layout is mode A at 20 kHz and its DC
+    /// carrier sits at a fixed 33 kHz (see `decdrm_station::fm`).
+    #[serde(rename = "drm30-over-fm")]
+    Drm30OverFm,
 }
 
 impl ReceiverMode {
-    pub const ALL: [ReceiverMode; 2] = [Self::Auto, Self::ModeE];
+    pub const ALL: [ReceiverMode; 3] = [Self::Auto, Self::ModeE, Self::Drm30OverFm];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
             Self::ModeE => "Mode E (DRM+)",
+            Self::Drm30OverFm => "DRM30 over FM",
         }
     }
 
@@ -381,6 +387,16 @@ impl ReceiverMode {
         match self {
             Self::Auto => None,
             Self::ModeE => Some((RobustnessMode::E, SpectrumOccupancy::SO_0)),
+            Self::Drm30OverFm => Some((RobustnessMode::A, SpectrumOccupancy::SO_5)),
+        }
+    }
+
+    /// The DC carrier the mode is defined at, for the modes that have a fixed one.
+    /// DRM30 over FM puts its mode A signal at 33 kHz in a 192 kHz FM multiplex.
+    pub fn fixed_dc_hz(self) -> Option<f64> {
+        match self {
+            Self::Drm30OverFm => Some(decdrm_station::fm::DRM30_OVER_FM_IF_HZ),
+            _ => None,
         }
     }
 }
@@ -536,6 +552,11 @@ impl Settings {
     /// resampled to. A file's own rate does not matter; this is what the OFDM chain runs
     /// at, and robustness mode E (DRM+) needs more than 48 kHz.
     pub fn working_rate(&self) -> WorkingRate {
+        // DRM30 over FM is defined in a 192 kHz FM multiplex; whatever rate the picker
+        // last said, that mode always runs at 192 kHz.
+        if self.receiver_mode == ReceiverMode::Drm30OverFm {
+            return WorkingRate::R192;
+        }
         WorkingRate::new(self.working_rate_hz).unwrap_or(WorkingRate::R48)
     }
 
@@ -545,6 +566,40 @@ impl Settings {
             SignalFormat::Real => InputFormat::Real(self.real_channel.real_channel()),
             SignalFormat::Iq => InputFormat::Iq { swap: false },
             SignalFormat::IqSwapped => InputFormat::Iq { swap: true },
+        }
+    }
+
+    /// Whether the receiver gets a real (positive-band only) input. A KiwiSDR brings
+    /// I/Q and the MDI source carries no signal, whatever the format picker says.
+    pub fn receiver_real_input(&self) -> bool {
+        matches!(self.source, SourceKind::File | SourceKind::Device)
+            && matches!(self.format, SignalFormat::Real)
+    }
+
+    /// The channel layout of the pinned mode (mode and occupancy), if a mode is pinned.
+    pub fn pinned_layout(&self) -> Option<ChannelLayout> {
+        let (mode, occupancy) = self.receiver_mode.pinned()?;
+        ChannelLayout::new(mode, occupancy)
+    }
+
+    /// Where the DC carrier may sit for the pinned mode, the working rate and the input
+    /// format (Hz): the signal has to fall inside the band the rate gives us. `None`
+    /// while searching (the receiver finds the carrier itself) or when the signal does
+    /// not fit at all.
+    pub fn dc_range_hz(&self) -> Option<(f64, f64)> {
+        self.pinned_layout()?.dc_range_hz(self.working_rate(), self.receiver_real_input())
+    }
+
+    /// The DC carrier the pinned receiver actually gets: a value left over from before
+    /// a rate or format change is brought into the range that mode accepts, instead of
+    /// mixing the signal out of the band.
+    pub fn effective_dc_hz(&self) -> f64 {
+        if let Some(hz) = self.receiver_mode.fixed_dc_hz() {
+            return hz;
+        }
+        match self.dc_range_hz() {
+            Some((min, max)) => self.dc_hz.clamp(min, max),
+            None => self.dc_hz,
         }
     }
 
@@ -580,6 +635,23 @@ impl Settings {
             "" => None,
             r => Some(r.parse().map_err(|e| format!("remote control (RCI) address: {e}"))?),
         };
+        // A pinned mode needs its whole signal inside the band the working rate gives
+        // us. Without room for it the receiver could only see part of the carriers and
+        // silently never acquire; say so instead.
+        if self.source != SourceKind::Mdi
+            && self.pinned_layout().is_some()
+            && self.dc_range_hz().is_none()
+        {
+            let layout = self.pinned_layout().expect("checked just above");
+            let (lo, hi) = layout.span_hz();
+            let band = if self.receiver_real_input() { "real" } else { "I/Q" };
+            return Err(format!(
+                "the pinned mode spans {:.1} kHz, which does not fit a {band} input at {} kHz — \
+                 raise the working rate or switch the input format",
+                (hi - lo) / 1000.0,
+                self.working_rate().hz() as f64 / 1000.0
+            ));
+        }
         // `..EngineConfig::default()` ("struct update syntax") takes every field not
         // named here from the engine's defaults, so this keeps compiling when the
         // engine gains new options.
@@ -597,7 +669,7 @@ impl Settings {
                 // offers no other mode to pin: A–D are expressed by the FAC and found by
                 // the search, so there is nothing to gain by pinning them.
                 pinned: self.receiver_mode.pinned(),
-                dc_hz: self.dc_hz,
+                dc_hz: self.effective_dc_hz(),
                 ..ReceiverConfig::default()
             },
             play_audio: self.play_audio,
@@ -888,6 +960,7 @@ mod tests {
         // Pinning DRM+ is how a mode E signal becomes reachable: the search cannot find it.
         // Its occupancy is always 0, so the GUI derives that rather than storing it.
         s.receiver_mode = ReceiverMode::ModeE;
+        s.working_rate_hz = WorkingRate::R192.hz();
         assert_eq!(
             s.engine_config().unwrap().receiver.pinned,
             Some((RobustnessMode::E, SpectrumOccupancy::SO_0))
@@ -923,6 +996,67 @@ mod tests {
 
         let no_file = Settings::default();
         assert!(no_file.engine_config().is_err());
+    }
+
+    #[test]
+    fn the_dc_range_comes_from_the_pinned_layout_rate_and_format() {
+        let mut s = Settings::default();
+        assert_eq!(s.dc_range_hz(), None, "a searching receiver has no DC range");
+        s.receiver_mode = ReceiverMode::ModeE;
+        s.working_rate_hz = WorkingRate::R192.hz();
+        s.format = SignalFormat::Real;
+        let (min, max) = s.dc_range_hz().unwrap();
+        assert!(min > 47_000.0 && max < 49_000.0, "{min}..{max}");
+        // A carrier outside the band is pulled back in, not passed on to the receiver.
+        s.dc_hz = -20_000.0;
+        assert_eq!(s.effective_dc_hz(), min);
+        assert_eq!(s.engine_config().unwrap().receiver.dc_hz, min);
+        // A value inside the range is left alone: the reference recordings carry +20 kHz,
+        // which I/Q at 120 kHz still accepts.
+        s.format = SignalFormat::Iq;
+        s.working_rate_hz = WorkingRate::R120.hz();
+        s.dc_hz = 20_000.0;
+        assert_eq!(s.engine_config().unwrap().receiver.dc_hz, 20_000.0);
+        // At 120 kHz a real input cannot hold mode E at all: refused with a reason instead
+        // of starting a receiver that could only see part of the carriers.
+        s.format = SignalFormat::Real;
+        assert!(s.engine_config().unwrap_err().contains("does not fit"), "{:?}", s.engine_config());
+        // A KiwiSDR brings I/Q whatever the format picker says.
+        s.source = SourceKind::Kiwi;
+        s.kiwi.address = "http://kiwi.example:8074/?f=6140iqz10".into();
+        s.kiwi.freq_khz = 6140.0;
+        assert!(!s.receiver_real_input());
+        assert!(s.engine_config().is_ok());
+        // Searching needs no DC range.
+        s.receiver_mode = ReceiverMode::Auto;
+        assert_eq!(s.dc_range_hz(), None);
+    }
+
+    #[test]
+    fn drm30_over_fm_pins_mode_a_at_33_khz() {
+        let mut s = Settings {
+            file: Some("dof.wav".into()),
+            working_rate_hz: WorkingRate::R48.hz(),
+            ..Settings::default()
+        };
+        s.receiver_mode = ReceiverMode::Drm30OverFm;
+        s.dc_hz = 12_345.0;
+        // The mode has its own fixed rate and DC carrier: what was saved before does not
+        // matter, and the picker entry brings both along.
+        assert_eq!(s.working_rate(), WorkingRate::R192);
+        let cfg = s.engine_config().unwrap();
+        assert_eq!(cfg.receiver.pinned, Some((RobustnessMode::A, SpectrumOccupancy::SO_5)));
+        assert_eq!(cfg.receiver.working_rate, WorkingRate::R192);
+        assert_eq!(cfg.receiver.dc_hz, 33_000.0);
+        assert_eq!(s.effective_dc_hz(), 33_000.0);
+        assert_eq!(s.receiver_mode.fixed_dc_hz(), Some(33_000.0));
+        assert_eq!(s.receiver_mode.label(), "DRM30 over FM");
+        // A real input at 192 kHz can hold the 20 kHz mode A signal at 33 kHz.
+        assert!(s.engine_config().is_ok());
+        // The settings name is stable and readable back.
+        let text = toml::to_string(&s).unwrap();
+        assert!(text.contains("drm30-over-fm"), "{text}");
+        assert_eq!(parse(&text).unwrap().receiver_mode, ReceiverMode::Drm30OverFm);
     }
 
     #[test]

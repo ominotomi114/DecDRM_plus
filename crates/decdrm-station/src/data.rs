@@ -2,8 +2,10 @@
 //! (a [`DataUnitSource`]) and the applications of one stream into its packet-mode
 //! [`DataEncoder`].
 //!
-//! * Slideshow — every JPEG/PNG of a folder, cycled in name order
-//!   ([`SlideShowFeeder`]: MOT header mode, TriggerTime "now").
+//! * Slideshow — every JPEG/PNG of a folder, cycled in name order, read again at the
+//!   start of every cycle so images can be added, removed or replaced while
+//!   transmitting ([`SlideshowFolder`]; [`SlideShowFeeder`]: MOT header mode,
+//!   TriggerTime "now").
 //! * Website — a directory tree in a MOT directory-mode carousel.
 //! * Journaline — pages from a TOML/JSON page file ([`JournalineFile`]), loaded again
 //!   when it changes while the station transmits ([`JournalineWatch`]): new and changed
@@ -104,10 +106,145 @@ pub(crate) fn check_content(cfg: &StationConfig, app: &AppSettings) -> Result<()
     Ok(())
 }
 
+/// The source of one application with what keeps running beside it: the Journaline
+/// watcher, and (for a folder read again while transmitting) the log it shares with
+/// the station.
+pub(crate) struct BuiltSource {
+    pub(crate) source: Source,
+    pub(crate) journaline: Option<JournalineWatch>,
+    /// Log lines of a source that reloads while transmitting (slideshow folders).
+    pub(crate) log: Option<Arc<Mutex<Vec<String>>>>,
+}
+
+/// What decides whether a slideshow folder must be read again: its image files'
+/// paths, lengths and modification times.
+type ImageStamp = (PathBuf, u64, Option<SystemTime>);
+
+/// A slideshow folder whose images are read again at the start of every carousel
+/// cycle: images added, removed or replaced while the station transmits go out with
+/// the next cycle. A folder that does not load (or has no images) leaves the slides
+/// already on the air and logs why, like a Journaline page file that does not load.
+struct SlideshowFolder {
+    dir: PathBuf,
+    /// `segment_size` from the application settings, applied to every load.
+    segment_size: Option<usize>,
+    feeder: SlideShowFeeder,
+    /// The folder's images when `feeder` was last loaded.
+    loaded: Vec<ImageStamp>,
+    /// `feeder.transmissions()` when the current cycle started.
+    cycle_start: u64,
+    /// Slides in the current cycle.
+    cycle_slides: usize,
+    /// The last reload error (logged once until it changes or a load succeeds).
+    problem: Option<String>,
+    /// Log lines for [`Station::take_log`].
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl SlideshowFolder {
+    fn new(dir: PathBuf, segment_size: Option<usize>, feeder: SlideShowFeeder, loaded: Vec<ImageStamp>) -> Self {
+        Self {
+            cycle_slides: feeder.len(),
+            cycle_start: feeder.transmissions(),
+            dir,
+            segment_size,
+            feeder,
+            loaded,
+            problem: None,
+            log: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// A handle on the reload log lines.
+    fn log(&self) -> Arc<Mutex<Vec<String>>> {
+        Arc::clone(&self.log)
+    }
+
+    fn note(&mut self, line: String) {
+        self.log.lock().unwrap_or_else(PoisonError::into_inner).push(line);
+    }
+
+    /// Remember a reload that failed: log it once, keep the slides on the air.
+    fn failed(&mut self, message: String) {
+        if self.problem.as_deref() != Some(message.as_str()) {
+            self.problem = Some(message.clone());
+            self.note(message);
+        }
+    }
+
+    /// Load the folder again if its images changed since the last load.
+    fn reload(&mut self) {
+        let stamps = match image_stamps(&self.dir) {
+            Ok(stamps) => stamps,
+            Err(e) => {
+                self.failed(format!("slideshow folder {}: {e}", self.dir.display()));
+                return;
+            }
+        };
+        if stamps == self.loaded {
+            self.problem = None;
+            return;
+        }
+        let mut fresh = match SlideShowFeeder::from_dir(&self.dir) {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                self.failed(format!("slideshow folder {}: {e}", self.dir.display()));
+                return;
+            }
+        };
+        if fresh.is_empty() {
+            self.failed(format!("slideshow folder {} has no JPEG or PNG images", self.dir.display()));
+            return;
+        }
+        if let Some(size) = self.segment_size
+            && let Err(e) = fresh.set_segment_size(size)
+        {
+            self.failed(format!("slideshow folder {}: {e}", self.dir.display()));
+            return;
+        }
+        let slides = fresh.len();
+        self.feeder.replace_from(fresh);
+        self.loaded = stamps;
+        self.problem = None;
+        self.note(format!("slideshow folder {}: {slides} image(s) loaded again", self.dir.display()));
+    }
+}
+
+impl DataUnitSource for SlideshowFolder {
+    fn next_data_unit(&mut self) -> Option<Vec<u8>> {
+        // A cycle is over once its last slide has been scheduled and every data group
+        // of the cycle has been handed out: now is the moment to read the folder again.
+        if self.feeder.encoder_mut().queued() == 0
+            && self.feeder.transmissions() - self.cycle_start == self.cycle_slides as u64
+        {
+            self.reload();
+            self.cycle_start = self.feeder.transmissions();
+            self.cycle_slides = self.feeder.len();
+        }
+        self.feeder.next_data_unit()
+    }
+}
+
+/// The images of a slideshow folder (the files [`SlideShowFeeder::from_dir`] loads)
+/// with their lengths and modification times, sorted by path.
+fn image_stamps(dir: &Path) -> std::io::Result<Vec<ImageStamp>> {
+    let mut stamps = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if !is_image(&path) {
+            continue;
+        }
+        let meta = std::fs::metadata(&path)?;
+        stamps.push((path, meta.len(), meta.modified().ok()));
+    }
+    stamps.sort();
+    Ok(stamps)
+}
+
 /// The carousel of one application, and for Journaline the watch that loads its page
 /// file again when it changes. `epg_scope` is the id of the service an EPG describes
 /// (its ScopeId, [`StationConfig::epg_scope`]).
-pub(crate) fn build_source(cfg: &StationConfig, app: &AppSettings, epg_scope: u32) -> Result<(Source, Option<JournalineWatch>), String> {
+pub(crate) fn build_source(cfg: &StationConfig, app: &AppSettings, epg_scope: u32) -> Result<BuiltSource, String> {
     let segment = |mot: &mut MotEncoder| -> Result<(), String> {
         if let Some(s) = app.segment_size {
             mot.set_segment_size(s).map_err(|e| e.to_string())?;
@@ -123,7 +260,10 @@ pub(crate) fn build_source(cfg: &StationConfig, app: &AppSettings, epg_scope: u3
                 return Err(format!("slideshow folder {} has no JPEG or PNG images", dir.display()));
             }
             segment(feeder.encoder_mut())?;
-            Box::new(feeder)
+            let stamps = image_stamps(&dir).map_err(|e| format!("slideshow folder {}: {e}", dir.display()))?;
+            let folder = SlideshowFolder::new(dir, app.segment_size, feeder, stamps);
+            let log = folder.log();
+            return Ok(BuiltSource { source: Box::new(folder), journaline: None, log: Some(log) });
         }
         AppKind::Website => {
             let dir = required_path(cfg, app)?;
@@ -139,7 +279,7 @@ pub(crate) fn build_source(cfg: &StationConfig, app: &AppSettings, epg_scope: u3
         }
         AppKind::Journaline => {
             let watch = JournalineWatch::open(cfg, app)?;
-            return Ok((Box::new(watch.carousel()), Some(watch)));
+            return Ok(BuiltSource { source: Box::new(watch.carousel()), journaline: Some(watch), log: None });
         }
         AppKind::Epg => {
             let programmes = epg_programmes(cfg, app)?;
@@ -163,7 +303,7 @@ pub(crate) fn build_source(cfg: &StationConfig, app: &AppSettings, epg_scope: u3
             Box::new(raw)
         }
     };
-    Ok((source, None))
+    Ok(BuiltSource { source, journaline: None, log: None })
 }
 
 /// The packet-mode encoder of a data stream carrying `apps` (application settings,
@@ -666,8 +806,9 @@ mod tests {
         app.path = Some(".".into());
         app.compress = true;
         check_content(&cfg, &app).unwrap();
-        let (src, watch) = build_source(&cfg, &app, 1).unwrap();
-        assert!(watch.is_none());
+        let built = build_source(&cfg, &app, 1).unwrap();
+        assert!(built.journaline.is_none());
+        let src = built.source;
         let mut enc = stream_encoder(48, vec![(&app, 0, src)]).unwrap();
         let mut dec = DataDecoder::new(DataServiceConfig::packet(UserApplication::BroadcastWebsite, 0, 45));
         let events: Vec<DataEvent> = (0..10).flat_map(|_| dec.push_frame(&enc.next_frame(480))).collect();
@@ -699,8 +840,8 @@ mod tests {
         let cfg = StationConfig { base_dir: Some(dir.path().to_path_buf()), ..Default::default() };
         let mut app = AppSettings::new(AppKind::Journaline);
         app.path = Some("pages.toml".into());
-        let (_, watch) = build_source(&cfg, &app, 1).unwrap();
-        let mut watch = watch.expect("Journaline is watched");
+        let built = build_source(&cfg, &app, 1).unwrap();
+        let mut watch = built.journaline.expect("Journaline is watched");
         assert_eq!(watch.status.pages, 2);
         let text = |w: &JournalineWatch| match &w.carousel.lock().get(1).unwrap().body {
             decdrm_data::journaline::NmlBody::PlainText(t) => t.clone(),
@@ -751,8 +892,8 @@ mod tests {
         let mut app = AppSettings::new(AppKind::Journaline);
         app.feeds = vec![server.url("/news"), server.url("/sport")];
         check_content(&cfg, &app).unwrap();
-        let (_, watch) = build_source(&cfg, &app, 1).unwrap();
-        let mut watch = watch.expect("Journaline is watched");
+        let built = build_source(&cfg, &app, 1).unwrap();
+        let mut watch = built.journaline.expect("Journaline is watched");
         let page = |w: &JournalineWatch, id: u16| w.carousel.lock().get(id).cloned().unwrap();
         assert_eq!(watch.status.pages, 6);
         assert_eq!(page(&watch, 0), NmlObject::menu(0, "News feeds", vec![MenuItem::new(1, "News"), MenuItem::new(4, "Sport")]));
@@ -839,5 +980,59 @@ mod tests {
         let mut dec = DataDecoder::new(DataServiceConfig::packet(UserApplication::Epg, 2, 45));
         let found = (0..20).flat_map(|_| dec.push_frame(&enc.next_frame(480))).any(|e| matches!(e, DataEvent::Epg { .. }));
         assert!(found);
+    }
+
+    /// A slideshow folder is read again at every carousel cycle: an image added while
+    /// transmitting goes out with the next cycle, and an emptied folder keeps the old
+    /// slides on the air and says why.
+    #[test]
+    fn slideshow_folder_reloads_at_the_cycle_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.png"), [0x89, b'P', b'N', b'G', 1, 1, 1]).unwrap();
+        let cfg = StationConfig { base_dir: Some(dir.path().to_path_buf()), ..Default::default() };
+        let mut app = AppSettings::new(AppKind::Slideshow);
+        app.path = Some(".".into());
+        let built = build_source(&cfg, &app, 1).unwrap();
+        let log = built.log.clone().expect("a slideshow folder logs its reloads");
+        let mut src = built.source;
+        let has = |bytes: &[u8], needle: &str| bytes.windows(needle.len()).any(|w| w == needle.as_bytes());
+
+        // One cycle of the single slide: its header and its body data group.
+        let header = src.next_data_unit().unwrap();
+        let _body = src.next_data_unit().unwrap();
+        assert!(has(&header, "a.png"), "the slide header names the image");
+
+        // Add a second image: the next cycle carries both.
+        std::fs::write(dir.path().join("b.png"), [0x89, b'P', b'N', b'G', 2, 2, 2]).unwrap();
+        let mut saw_new = false;
+        for _ in 0..40 {
+            if has(&src.next_data_unit().unwrap(), "b.png") {
+                saw_new = true;
+                break;
+            }
+        }
+        assert!(saw_new, "the image added to the folder goes out with the next cycle");
+        assert!(
+            log.lock().unwrap().iter().any(|l| l.contains("2 image(s) loaded again")),
+            "the reload is logged: {:?}",
+            log.lock().unwrap()
+        );
+
+        // Empty the folder: the problem is logged and the old slides stay on the air.
+        std::fs::remove_file(dir.path().join("a.png")).unwrap();
+        std::fs::remove_file(dir.path().join("b.png")).unwrap();
+        let mut still_on_air = false;
+        for _ in 0..40 {
+            if has(&src.next_data_unit().unwrap(), "a.png") {
+                still_on_air = true;
+                break;
+            }
+        }
+        assert!(still_on_air, "the old slides keep going out when the folder is empty");
+        assert!(
+            log.lock().unwrap().iter().any(|l| l.contains("has no JPEG or PNG images")),
+            "the empty folder is reported: {:?}",
+            log.lock().unwrap()
+        );
     }
 }

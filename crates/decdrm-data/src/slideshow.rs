@@ -322,6 +322,15 @@ impl SlideShowFeeder {
         Ok(feeder)
     }
 
+    /// Replace the slides with those of `fresh` (e.g. another [`Self::from_dir`]),
+    /// keeping this feeder's transport-id sequence and continuity counters running:
+    /// every new slide gets a transport id not used before, so receivers take the
+    /// changed slides as new. The segment size of this feeder is kept. Call it at a
+    /// cycle boundary (all data groups of the current cycle handed out).
+    pub fn replace_from(&mut self, fresh: Self) {
+        self.mot.replace_objects(fresh.mot.objects().to_vec());
+    }
+
     /// Add an image with ContentName `name` and TriggerTime "Now".
     pub fn add_image(&mut self, name: &str, data: Vec<u8>) -> Result<u16> {
         let (subtype, _) =
@@ -433,5 +442,45 @@ mod tests {
         assert!(f.add_image("y.jpg", vec![0xFF, 0xD8, 0xFF, 0xE0]).is_ok());
         assert!(f.add_image("z.gif", b"GIF89a".to_vec()).is_err());
         assert_eq!(f.len(), 2);
+    }
+
+    /// All data groups of one carousel cycle, with the transport ids they carry.
+    fn one_cycle(f: &mut SlideShowFeeder) -> Vec<u16> {
+        let end = f.transmissions() + f.len() as u64;
+        let mut tids = Vec::new();
+        while f.transmissions() < end || f.encoder_mut().queued() > 0 {
+            let group = f.next_data_unit().expect("a non-empty carousel never runs dry");
+            let dg = crate::datagroup::DataGroup::parse(&group).unwrap();
+            tids.push(dg.transport_id().expect("MOT data group carries a transport id"));
+            if f.transmissions() == end && f.encoder_mut().queued() == 0 {
+                break;
+            }
+        }
+        tids
+    }
+
+    /// A reloaded folder replaces the slide set but keeps counting transport ids and
+    /// continuity, so receivers accept the new slides as new objects.
+    #[test]
+    fn replacement_starts_a_new_cycle_with_new_transport_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.png"), [0x89, b'P', b'N', b'G', 1, 1, 1]).unwrap();
+        let mut f = SlideShowFeeder::from_dir(dir.path()).unwrap();
+        let before = one_cycle(&mut f);
+        assert!(!before.is_empty());
+        assert_eq!(f.len(), 1);
+
+        std::fs::write(dir.path().join("b.png"), [0x89, b'P', b'N', b'G', 2, 2, 2]).unwrap();
+        std::fs::write(dir.path().join("c.png"), [0x89, b'P', b'N', b'G', 3, 3, 3]).unwrap();
+        let fresh = SlideShowFeeder::from_dir(dir.path()).unwrap();
+        f.replace_from(fresh);
+        assert_eq!(f.len(), 3);
+        let after = one_cycle(&mut f);
+        assert!(after.iter().all(|tid| !before.contains(tid)), "transport ids repeated: {before:?} then {after:?}");
+        let distinct: std::collections::HashSet<u16> = after.iter().copied().collect();
+        assert_eq!(distinct.len(), 3, "three slides, each with a transport id of its own: {after:?}");
+        // The next cycle still uses fresh ids (three slides, so the next three transmissions).
+        let third = one_cycle(&mut f);
+        assert!(third.iter().all(|tid| !before.contains(tid) && !after.contains(tid)));
     }
 }

@@ -496,6 +496,46 @@ impl ChannelLayout {
     pub const fn bandwidth_khz(self) -> f64 {
         self.occupancy.bandwidth_khz(self.mode)
     }
+
+    /// Where the carriers lie relative to the DC carrier, in Hz: from the lowest to the
+    /// highest carrier. Positive and negative for the symmetric layouts, wholly positive
+    /// for mode A's low occupancies (4.5 and 5 kHz: no carrier below the DC carrier).
+    pub fn span_hz(self) -> (f64, f64) {
+        let (kmin, kmax) = self.carrier_range();
+        let df = self.mode.carrier_spacing();
+        (f64::from(kmin) * df, f64::from(kmax) * df)
+    }
+
+    /// Frequencies (Hz) the DC carrier may sit at in an input running at `rate`.
+    ///
+    /// The signal occupies `dc + span_hz()`, and that has to stay inside what the input
+    /// delivers: `−fs/2 … fs/2` for I/Q, but only `0 … fs/2` for a real input (its
+    /// analytic converter keeps the positive frequencies). [`None`] when the layout is
+    /// wider than the band itself — e.g. a real input at 120 kHz cannot hold a 100 kHz
+    /// DRM+ signal, while at 192 kHz it can, at almost exactly 48 kHz.
+    ///
+    /// This is the receiver's counterpart of the transmitter's
+    /// [`crate::tx::output::suggested_if_hz_at`].
+    pub fn dc_range_hz(self, rate: WorkingRate, real_input: bool) -> Option<(f64, f64)> {
+        let (lo, hi) = self.span_hz();
+        let nyquist = f64::from(rate.hz()) / 2.0;
+        // I/Q may put the DC carrier anywhere between −fs/2 and +fs/2; a real input only
+        // between 0 and fs/2 (the DC carrier is a carrier above 0 Hz there).
+        let (min, max) = if real_input {
+            (-lo, nyquist - hi)
+        } else {
+            (-nyquist - lo, nyquist - hi)
+        };
+        (min <= max).then_some((min, max))
+    }
+
+    /// A DC carrier frequency that centres the signal in the band `rate` gives the input
+    /// format, rounded to 100 Hz. `None` when [`Self::dc_range_hz`] is empty.
+    pub fn suggested_dc_hz(self, rate: WorkingRate, real_input: bool) -> Option<f64> {
+        let (min, max) = self.dc_range_hz(rate, real_input)?;
+        let centre = ((min + max) / 200.0).round() * 100.0;
+        Some(centre.clamp(min, max))
+    }
 }
 
 impl fmt::Display for ChannelLayout {
@@ -693,5 +733,60 @@ mod tests {
         }
         // A rate exactly between two supported ones takes the lower.
         assert_eq!(WorkingRate::closest(108_000), WorkingRate::R96);
+    }
+
+    /// The DC-carrier range a pinned receiver may accept is the input band minus the
+    /// signal's own span — and for a real input the band is 0…fs/2, not ±fs/2.
+    #[test]
+    fn the_dc_range_accounts_for_the_band_and_the_signal_width() {
+        let e = ChannelLayout::new(RobustnessMode::E, SpectrumOccupancy::SO_0).unwrap();
+        let (lo, hi) = e.span_hz();
+        assert!((lo + 47_111.11).abs() < 1.0, "{lo}");
+        assert!((hi - 47_111.11).abs() < 1.0, "{hi}");
+        // I/Q at 192 kHz: the band is 192 kHz wide, so ±48.9 kHz is left for the carrier.
+        let (min, max) = e.dc_range_hz(WorkingRate::R192, false).unwrap();
+        assert!((min + 48_888.89).abs() < 1.0, "{min}");
+        assert!((max - 48_888.89).abs() < 1.0, "{max}");
+        // Real at 192 kHz: only 0…96 kHz, so the carrier must sit just below 48 kHz.
+        let (min, max) = e.dc_range_hz(WorkingRate::R192, true).unwrap();
+        assert!((min - 47_111.11).abs() < 1.0, "{min}");
+        assert!((max - 48_888.89).abs() < 1.0, "{max}");
+        assert_eq!(e.suggested_dc_hz(WorkingRate::R192, true), Some(48_000.0));
+        assert_eq!(e.suggested_dc_hz(WorkingRate::R192, false), Some(0.0));
+        // I/Q at 120 kHz still has ±12.9 kHz; a real input at 120 kHz cannot hold the
+        // 94.2 kHz wide signal at all (its whole band is 60 kHz wide).
+        let (min, max) = e.dc_range_hz(WorkingRate::R120, false).unwrap();
+        assert!((min + 12_888.89).abs() < 1.0, "{min}");
+        assert!((max - 12_888.89).abs() < 1.0, "{max}");
+        assert!(e.dc_range_hz(WorkingRate::R120, true).is_none());
+        assert!(e.dc_range_hz(WorkingRate::R48, false).is_none());
+        assert_eq!(e.suggested_dc_hz(WorkingRate::R48, false), None);
+        // Modes A–D: the middle of the range is the transmitter's suggested IF (12 kHz for
+        // 9/10 kHz layouts, lower for the ones whose carriers are all above the DC carrier).
+        let a5 = ChannelLayout::new(RobustnessMode::A, SpectrumOccupancy::SO_5).unwrap();
+        let (min, _) = a5.dc_range_hz(WorkingRate::R48, true).unwrap();
+        assert!((min - a5.span_hz().0.abs()).abs() < 1e-6, "{min}");
+        assert_eq!(a5.suggested_dc_hz(WorkingRate::R48, true), Some(7_000.0));
+        let b3 = ChannelLayout::new(RobustnessMode::B, SpectrumOccupancy::SO_3).unwrap();
+        assert_eq!(b3.suggested_dc_hz(WorkingRate::R48, true), Some(12_000.0));
+        // Mode A's low occupancies have no carrier below DC: the lowest carrier is at
+        // +83.3 Hz, so the range starts slightly below 0 (the carrier may sit there).
+        let a0 = ChannelLayout::new(RobustnessMode::A, SpectrumOccupancy::SO_0).unwrap();
+        let (min, _) = a0.dc_range_hz(WorkingRate::R48, true).unwrap();
+        assert!((min + a0.span_hz().0).abs() < 1e-6, "{min}");
+        assert!(min < 0.0 && min > -200.0, "{min}");
+        // Every layout that fits in a band has a suggestion inside its own range.
+        for m in RobustnessMode::ALL {
+            for so in SpectrumOccupancy::ALL {
+                let Some(l) = ChannelLayout::new(m, so) else { continue };
+                for rate in WorkingRate::ALL {
+                    for real in [false, true] {
+                        let Some((min, max)) = l.dc_range_hz(rate, real) else { continue };
+                        let c = l.suggested_dc_hz(rate, real).unwrap();
+                        assert!(c >= min && c <= max, "{l} {rate} real={real}: {c} not in {min}..{max}");
+                    }
+                }
+            }
+        }
     }
 }

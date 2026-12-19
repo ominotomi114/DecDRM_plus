@@ -21,7 +21,7 @@ use crate::panels::website::WebsiteView;
 use crate::panels::{self, heading};
 use crate::receiver::RxSession;
 use crate::schedule::ScheduleView;
-use crate::settings::{DataTab, Page, PlotTab, Settings, SettingsStore, SignalFormat, SourceKind, ThemeChoice};
+use crate::settings::{DataTab, Page, PlotTab, ReceiverMode, Settings, SettingsStore, SignalFormat, SourceKind, ThemeChoice};
 use crate::transmitter::TxSession;
 use crate::tx_config;
 use decdrm_engine::decdrm_kiwi::KiwiAddress;
@@ -360,6 +360,7 @@ impl DecDrmApp {
                 &mut self.settings.waterfall_fit,
                 &self.rx.history,
                 self.rx.snap.diversity.as_ref().map(|d| (d, &self.rx.diversity)),
+                self.settings.receiver_mode == ReceiverMode::Drm30OverFm,
             );
             // The Schedule tab shares the plot area's tab bar.
             if self.settings.plot_tab == PlotTab::Schedule {

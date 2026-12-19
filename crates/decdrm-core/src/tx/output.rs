@@ -201,9 +201,7 @@ impl OutputConfig {
 /// Frequency range (Hz, relative to the DC carrier) from the lowest to the highest
 /// carrier of `layout`.
 pub fn carrier_span_hz(layout: ChannelLayout) -> (Real, Real) {
-    let (kmin, kmax) = layout.carrier_range();
-    let df = layout.mode.carrier_spacing();
-    (Real::from(kmin) * df, Real::from(kmax) * df)
+    layout.span_hz()
 }
 
 /// A sensible real IF for `layout`: the one that centres the signal in the 0..24 kHz
@@ -234,7 +232,33 @@ pub fn recommended_if_range_hz(layout: ChannelLayout) -> (Real, Real) {
 pub fn recommended_if_range_hz_at(layout: ChannelLayout, rate: WorkingRate) -> (Real, Real) {
     let (lo, hi) = carrier_span_hz(layout);
     let nyq = Real::from(rate) / 2.0;
-    (((REAL_EDGE_GUARD_HZ - lo) / 100.0).ceil() * 100.0, ((nyq - REAL_EDGE_GUARD_HZ - hi) / 100.0).floor() * 100.0)
+    let min = ((REAL_EDGE_GUARD_HZ - lo) / 100.0).ceil() * 100.0;
+    let max = ((nyq - REAL_EDGE_GUARD_HZ - hi) / 100.0).floor() * 100.0;
+    if min <= max {
+        return (min, max);
+    }
+    // The guard itself does not fit: mode E at 192 kHz leaves 0.89 kHz per side, and at
+    // 120 kHz a real output cannot hold its 94 kHz width at all. Fall back to the IFs
+    // the output stage accepts, rounded inwards — possibly an empty range.
+    accepted_if_range_hz_at(layout, rate)
+}
+
+/// Real IFs (Hz) that keep the whole signal inside what [`OutputStage::new`] accepts at
+/// `rate` — carriers strictly inside `0 … fs/2` — rounded to 100 Hz inwards. `min > max`
+/// when the layout is wider than the band the rate gives a real output.
+pub fn accepted_if_range_hz_at(layout: ChannelLayout, rate: WorkingRate) -> (Real, Real) {
+    let (lo, hi) = carrier_span_hz(layout);
+    let nyq = Real::from(rate) / 2.0;
+    (((-lo) / 100.0).ceil() * 100.0, ((nyq - hi) / 100.0).floor() * 100.0)
+}
+
+/// I/Q DC-carrier offsets (Hz) that keep the whole signal inside what
+/// [`OutputStage::new`] accepts at `rate` — strictly inside `−fs/2 … fs/2` — rounded
+/// to 100 Hz inwards. `min > max` when the layout is wider than the rate's band.
+pub fn accepted_iq_offset_range_hz_at(layout: ChannelLayout, rate: WorkingRate) -> (Real, Real) {
+    let (lo, hi) = carrier_span_hz(layout);
+    let nyq = Real::from(rate) / 2.0;
+    (((-nyq - lo) / 100.0).ceil() * 100.0, ((nyq - hi) / 100.0).floor() * 100.0)
 }
 
 /// Streaming FIR with real taps over complex samples.
@@ -594,6 +618,31 @@ mod tests {
         assert!(OutputStage::new(so5, OutputConfig::real(12_000.0)).is_err());
         assert!(OutputStage::new(so5, OutputConfig::iq(12_000.0)).is_err());
         assert!(OutputStage::new(so5, OutputConfig::iq(0.0)).is_ok());
+    }
+
+    /// The IF helpers account for the working rate and the signal's width: the 48 kHz
+    /// suggestion cannot be carried over to mode E, and a real output at 120 kHz cannot
+    /// hold it at all.
+    #[test]
+    fn the_if_range_follows_the_working_rate_and_bandwidth() {
+        let e = layout(RobustnessMode::E, SpectrumOccupancy::SO_0);
+        let (lo, hi) = carrier_span_hz(e);
+        assert!(lo < -47_000.0 && hi > 47_000.0, "{lo} {hi}");
+        assert_eq!(suggested_if_hz_at(e, WorkingRate::R192), 48_000.0);
+        let (min, max) = accepted_if_range_hz_at(e, WorkingRate::R192);
+        assert_eq!((min, max), (47_200.0, 48_800.0));
+        assert!(OutputStage::new(e, OutputConfig::real_at(48_000.0, WorkingRate::R192)).is_ok());
+        // The 1.5 kHz edge guard does not fit at 192 kHz; the recommendation falls back to
+        // the accepted range rather than turning into an empty (min > max) one.
+        assert_eq!(recommended_if_range_hz_at(e, WorkingRate::R192), (min, max));
+        // A real output at 120 kHz cannot hold mode E at all.
+        let (min, max) = accepted_if_range_hz_at(e, WorkingRate::R120);
+        assert!(min > max, "{min}..{max}");
+        assert!(OutputStage::new(e, OutputConfig::real_at(48_000.0, WorkingRate::R120)).is_err());
+        // I/Q at 120 kHz: ±12.8 kHz of offset (rounded inwards from ±12.89 kHz).
+        assert_eq!(accepted_iq_offset_range_hz_at(e, WorkingRate::R120), (-12_800.0, 12_800.0));
+        assert!(OutputStage::new(e, OutputConfig::iq_at(12_000.0, WorkingRate::R120)).is_ok());
+        assert!(OutputStage::new(e, OutputConfig::iq_at(13_000.0, WorkingRate::R120)).is_err());
     }
 
     /// Tones at a few carriers: a real output puts them at IF + k·Δf, I/Q output at

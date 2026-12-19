@@ -290,28 +290,54 @@ impl TextMessageEncoder {
         }
     }
 
-    /// The four text bytes for the next logical frame.
-    pub fn next_piece(&mut self) -> [u8; 4] {
+    /// The four text bytes for the next logical frame, and whether this piece was the
+    /// last one of the message cycle: the next piece begins its first message again.
+    pub fn next_piece_with_cycle(&mut self) -> ([u8; 4], bool) {
         if self.pos == 0 {
             self.apply_pending();
         }
         // `let … else`: bind `seg` if there is a segment, otherwise leave the function.
-        let Some(seg) = self.segments.get(self.segment) else { return [0; 4] };
+        let Some(seg) = self.segments.get(self.segment) else { return ([0; 4], false) };
         let mut piece = [0u8; 4];
         piece.copy_from_slice(&seg[self.pos..self.pos + 4]);
         self.pos += 4;
+        let mut wrapped = false;
         if self.pos >= seg.len() {
             self.pos = 0;
             self.segment += 1;
             if self.segment == self.segments.len() {
                 let next = (self.message + 1) % self.messages.len();
+                wrapped = next == 0;
                 if self.messages.len() > 1 {
                     self.toggle = !self.toggle;
                 }
                 self.start_message(next);
             }
         }
-        piece
+        (piece, wrapped)
+    }
+
+    /// The four text bytes for the next logical frame.
+    pub fn next_piece(&mut self) -> [u8; 4] {
+        self.next_piece_with_cycle().0
+    }
+
+    /// Replace the message cycle at the boundary a `true` from
+    /// [`Self::next_piece_with_cycle`] just reported. The toggle bit keeps the value the
+    /// wrap gave it, so receivers still see the message change; unlike
+    /// [`Self::set_messages`] the new text starts right away (at the first piece of the
+    /// new cycle) instead of waiting for the next segment boundary.
+    pub fn replace_messages_after_wrap<S: AsRef<str>>(&mut self, texts: &[S]) {
+        self.pending = None;
+        self.messages = texts.iter().filter_map(|t| message_bytes(t.as_ref())).collect();
+        self.message = 0;
+        if self.messages.is_empty() {
+            self.segments.clear();
+            self.segment = 0;
+            self.pos = 0;
+        } else {
+            self.start_message(0);
+        }
     }
 
     fn start_message(&mut self, index: usize) {
@@ -530,5 +556,37 @@ mod tests {
             enc.next_piece();
         }
         assert_eq!(enc.next_piece(), [0; 4]);
+    }
+
+    /// The wrap flag marks the last piece of a cycle, and the messages can be replaced
+    /// right there: the decoder reports the new text at the start of the next cycle.
+    #[test]
+    fn cycle_wrap_and_replacement() {
+        let mut enc = TextMessageEncoder::new();
+        enc.add_message("One");
+        enc.add_message("Two");
+        let mut dec = TextMessageDecoder::new();
+        let mut wraps = 0;
+        let mut seen = Vec::new();
+        let mut pieces = 0;
+        loop {
+            let (piece, wrapped) = enc.next_piece_with_cycle();
+            if let Some(TextEvent::Message(m)) = dec.push(piece) {
+                seen.push(m.text());
+            }
+            pieces += 1;
+            assert!(pieces < 400, "never wrapped");
+            if wrapped {
+                wraps += 1;
+                if wraps == 1 {
+                    enc.replace_messages_after_wrap(&["Fresh text"]);
+                } else {
+                    break;
+                }
+            }
+        }
+        assert!(seen.iter().any(|t| t == "One"), "{seen:?}");
+        assert!(seen.iter().any(|t| t == "Two"), "{seen:?}");
+        assert_eq!(seen.last().map(String::as_str), Some("Fresh text"), "{seen:?}");
     }
 }

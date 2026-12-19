@@ -188,6 +188,21 @@ impl MotEncoder {
         self.dir_dirty = true;
     }
 
+    /// Replace every object, e.g. with a carousel read again from a changed folder,
+    /// without restarting the encoder: each object gets a new transport id from the
+    /// running sequence and the continuity counters carry on, so a receiver does not
+    /// take the new objects for ones it has already delivered. Call it at a cycle
+    /// boundary (nothing queued); queued data groups would be dropped.
+    pub fn replace_objects(&mut self, mut objects: Vec<MotObject>) {
+        debug_assert!(self.queue.is_empty(), "replace_objects in the middle of a carousel cycle");
+        for object in &mut objects {
+            object.transport_id = self.alloc_tid();
+        }
+        self.objects = objects;
+        self.cursor = 0;
+        self.dir_dirty = true;
+    }
+
     /// The carousel content.
     pub fn objects(&self) -> &[MotObject] {
         &self.objects

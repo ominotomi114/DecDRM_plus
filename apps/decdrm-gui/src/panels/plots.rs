@@ -41,6 +41,7 @@ pub fn show(
     waterfall_fit: &mut bool,
     history: &History,
     diversity: Option<(&decdrm_engine::DiversityView, &DiversityHistory)>,
+    whole_mpx: bool,
 ) {
     ui.horizontal_wrapped(|ui| {
         for t in PlotTab::ALL {
@@ -64,7 +65,15 @@ pub fn show(
             &pal,
             avail.y,
         ),
-        PlotTab::Waterfall => waterfall_plot(ui, data, waterfall, &mut textures.waterfall, waterfall_fit, &pal, avail.y - 22.0),
+        PlotTab::Waterfall => {
+            // DRM30 over FM shares the band with the FM mono programme: the whole
+            // multiplex stays in view instead of zooming to the DRM carriers alone.
+            let mut fit = *waterfall_fit && !whole_mpx;
+            waterfall_plot(ui, data, waterfall, &mut textures.waterfall, &mut fit, &pal, avail.y - 22.0, whole_mpx);
+            if !whole_mpx {
+                *waterfall_fit = fit;
+            }
+        }
         PlotTab::Fading => fading_plot(ui, fading, &mut textures.fading, &pal, avail.y - 22.0),
         PlotTab::DelayDoppler => delay_doppler_plot(ui, data, &mut textures.delay_doppler, &pal, avail.y - 22.0),
         PlotTab::Constellations => {
@@ -228,6 +237,7 @@ fn waterfall_plot(
     fit: &mut bool,
     pal: &Palette,
     height: f32,
+    whole_mpx: bool,
 ) {
     let Some((texture_id, uv)) = texture.update(ui.ctx(), "waterfall", waterfall) else {
         placeholder(
@@ -277,8 +287,11 @@ fn waterfall_plot(
         });
     let (lo, hi) = waterfall.levels();
     ui.horizontal(|ui| {
-        ui.checkbox(fit, RichText::new("Fit to the DRM signal").small())
-            .on_hover_text("Show the DRM signal with a margin around it (once one is found), instead of the whole input band");
+        ui.add_enabled_ui(!whole_mpx, |ui| {
+            ui.checkbox(fit, RichText::new("Fit to the DRM signal").small())
+        })
+        .response
+        .on_hover_text("Show the DRM signal with a margin around it (once one is found), instead of the whole input band; off in DRM30 over FM: the whole FM multiplex stays visible");
         ui.label(
             RichText::new(format!(
                 "{} rows (~{:.0} s), newest at the top; colours {lo:.0} … {hi:.0} dB, following the noise floor and the strongest signals",

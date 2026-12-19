@@ -3,6 +3,8 @@
 use decdrm_core::fac::MscMode;
 use decdrm_core::mux::sdc::StreamLengths;
 use decdrm_core::mux::service::{AudioCodec, AudioMode};
+use decdrm_core::params::{RobustnessMode, SpectrumOccupancy, WorkingRate};
+use decdrm_core::tx::output::OutputFormat;
 use decdrm_station::{AppKind, Codec, PaprLaw, Part, StationConfig, StationError, StreamContent};
 use std::path::Path;
 
@@ -678,4 +680,67 @@ fn vhf_simulation_presets() {
     assert!(p.iter().any(|x| x.contains("speed_kmh 400")), "{p:?}");
     assert!(p.iter().any(|x| x.contains("carrier_mhz 10")), "{p:?}");
     assert!(!p.iter().any(|x| x.contains("channel 9")), "a VHF preset does not use channel: {p:?}");
+}
+
+/// A valid DRM30-over-FM configuration, with extra `[channel]` and `[output]` keys.
+fn dof(channel: &str, output: &str) -> String {
+    base()
+        .replace(
+            "[output]",
+            &format!(
+                "[channel]\nmode = \"A\"\noccupancy = 5\nworking_sample_rate = \"192kHz\"\ndrm30_over_fm = true\n{channel}\n[output]"
+            ),
+        )
+        .replace("file = \"out.wav\"", &format!("file = \"out.wav\"\n{output}"))
+}
+
+/// The fixed shape of DRM30 over FM: mode A / 20 kHz / 192 kHz, a real output with its
+/// DRM carrier at 33 kHz, and mode A's 400 ms frames.
+#[test]
+fn drm30_over_fm_plans_a_real_output_at_33_khz() {
+    for output in ["", "if_hz = 33000.0\n"] {
+        let cfg = parse(&dof("", output));
+        let plan = cfg.validate().unwrap_or_else(|e| panic!("{e}"));
+        assert!(plan.drm30_over_fm);
+        assert_eq!(plan.layout.mode, RobustnessMode::A);
+        assert_eq!(plan.layout.occupancy, SpectrumOccupancy::SO_5);
+        assert_eq!(plan.output.working_rate, WorkingRate::R192);
+        assert!(
+            matches!(plan.output.format, OutputFormat::Real { if_hz } if (if_hz - 33_000.0).abs() < 0.5),
+            "{:?}",
+            plan.output.format
+        );
+        assert_eq!(plan.frame_seconds(), 0.4);
+    }
+}
+
+/// Every value that DRM30 over FM locks is refused when it differs, with a message that
+/// names the fixed value.
+#[test]
+fn drm30_over_fm_refuses_anything_but_its_fixed_shape() {
+    let p = problems(&dof("", "").replace("mode = \"A\"", "mode = \"B\""));
+    assert!(has(&p, "DRM30 over FM carries a DRM30 mode A signal"), "{p:?}");
+
+    let p = problems(&dof("", "").replace("occupancy = 5", "occupancy = 3"));
+    assert!(has(&p, "uses the 20 kHz spectrum occupancy"), "{p:?}");
+
+    let p = problems(&dof("", "").replace("working_sample_rate = \"192kHz\"", "working_sample_rate = \"120kHz\""));
+    assert!(has(&p, "needs the 192 kHz working sample rate"), "{p:?}");
+
+    let p = problems(&dof("", "format = \"iq\"\n"));
+    assert!(has(&p, "needs a real output"), "{p:?}");
+
+    let p = problems(&dof("", "if_hz = 40000.0\n"));
+    assert!(has(&p, "puts the DRM carrier at a fixed 33 kHz"), "{p:?}");
+
+    let p = problems(&dof("", "preemphasis_us = 25.0\n"));
+    assert!(has(&p, "is not an FM pre-emphasis"), "{p:?}");
+
+    let p = problems(&dof("", "fm_gain_db = 30.0\n"));
+    assert!(has(&p, "is outside -60..20 dB"), "{p:?}");
+
+    // Without the flag the same document is an ordinary mode A station.
+    let plain = dof("", "").replace("drm30_over_fm = true\n", "");
+    let plan = parse(&plain).validate().unwrap_or_else(|e| panic!("{e}"));
+    assert!(!plan.drm30_over_fm);
 }

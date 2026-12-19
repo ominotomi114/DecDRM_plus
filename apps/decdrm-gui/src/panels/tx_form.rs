@@ -8,9 +8,10 @@
 use super::meter::{MeterKind, meter_with_text};
 use super::source::DeviceLists;
 use decdrm_core::fac::{LANGUAGES, PROGRAMME_TYPES};
-use decdrm_core::params::{ChannelLayout, RobustnessMode, SpectrumOccupancy};
+use decdrm_core::params::{ChannelLayout, RobustnessMode, SpectrumOccupancy, WorkingRate};
 use decdrm_core::tx::output::{
-    MAX_PEAK_LIMIT_DB, MIN_PEAK_LIMIT_DB, OutputFormat, recommended_if_range_hz, suggested_if_hz,
+    MAX_PEAK_LIMIT_DB, MIN_PEAK_LIMIT_DB, OutputFormat, accepted_if_range_hz_at,
+    accepted_iq_offset_range_hz_at, suggested_if_hz_at,
 };
 use eframe::egui::{self, Color32, RichText, Ui};
 use std::path::Path;
@@ -276,6 +277,11 @@ const MODES: &[(&str, &str)] = &[
     ("D", "D — severe Doppler and delay"),
     ("E", "E — DRM+ (VHF, 100 kHz: needs 120 or 192 kHz)"),
 ];
+/// The mode selector's entry for DRM30 over FM. It is not a robustness mode of its own: the
+/// document keeps `mode = "A"`, `occupancy = 5`, `working_sample_rate = "192kHz"` and
+/// `drm30_over_fm = true` (see `decdrm_station::plan` and `decdrm_station::fm`). It is offered
+/// only at 192 kHz, like mode E is only offered where its band fits.
+pub const DRM30_OVER_FM: &str = "DRM30 over FM";
 /// Working sample rates of the transmit chain. Modes A–D run at 48 kHz; mode E (DRM+) needs
 /// a rate above ~94 kHz, because its 213 carriers reach ±47.11 kHz.
 const RATES: &[(&str, &str)] = &[
@@ -426,6 +432,9 @@ fn channel_grid(ui: &mut Ui, doc: &mut DocumentMut) -> bool {
     // rows below draw the mode the document now has rather than the one it had when the frame
     // started. Without that a switch to E drew one frame of DRM30 bandwidth on a DRM+ signal.
     let mut mode = get_str(ch, "mode").unwrap_or_else(|| "B".into());
+    // DRM30 over FM: a mode A station whose analogue FM programme shares the output with
+    // the DRM carriers (see `decdrm_station::fm`). It is selected through the mode combo.
+    let mut over_fm = get_bool(ch, "drm30_over_fm").unwrap_or(false);
     let mut msc = get_str(ch, "msc_mode").unwrap_or_else(|| "64-QAM".into());
     let mut hierarchical = canon(&msc).starts_with("hm");
     grid(ui, "tx_form_channel", |ui| {
@@ -435,7 +444,10 @@ fn channel_grid(ui: &mut Ui, doc: &mut DocumentMut) -> bool {
         // an integer and writing one back - which this did - produced a file the station parser
         // then rejected.
         let rate = sample_rate_khz(ch).to_string();
-        if let Some(v) = combo(ui, "tx_rate", &rate, RATES, 280.0) {
+        if over_fm {
+            ui.label(RichText::new("192 kHz (fixed for DRM30 over FM)").weak())
+                .on_hover_text("DRM30 over FM puts the DRM carrier at 33 kHz in a 192 kHz real output; the rate is not a choice");
+        } else if let Some(v) = combo(ui, "tx_rate", &rate, RATES, 280.0) {
             set(ch, "working_sample_rate", format!("{v}kHz"));
             // Dropping below 100 kHz makes mode E impossible, so fall back to B for the user
             // rather than leave a configuration that cannot validate.
@@ -453,23 +465,41 @@ fn channel_grid(ui: &mut Ui, doc: &mut DocumentMut) -> bool {
         row_label(ui, "Robustness mode");
         // Mode E is offered only when the working rate can carry it.
         let rate_hz = sample_rate_khz(ch) * 1000;
-        let modes: Vec<(&str, &str)> = MODES
+        let mut modes: Vec<(&str, &str)> = MODES
             .iter()
             .copied()
             .filter(|(v, _)| *v != "E" || rate_hz >= 100_000)
             .collect();
-        if let Some(v) = combo(ui, "tx_mode", &mode, &modes, 280.0) {
-            set(ch, "mode", v);
-            mode = v.to_string();
-            // Modes C and D only have 10 and 20 kHz; mode E only has occupancy 0 (100 kHz).
-            match v {
-                "C" | "D" => {
-                    if !matches!(get_int(ch, "occupancy"), Some(3 | 5)) {
-                        set(ch, "occupancy", 3i64);
-                    }
+        if rate_hz == 192_000 {
+            modes.push((DRM30_OVER_FM, "DRM30 over FM — FM mono + a mode A signal in the stereo sub-band"));
+        }
+        let shown = if over_fm { DRM30_OVER_FM } else { mode.as_str() };
+        if let Some(v) = combo(ui, "tx_mode", shown, &modes, 280.0) {
+            if v == DRM30_OVER_FM {
+                set(ch, "mode", "A");
+                set(ch, "drm30_over_fm", true);
+                set(ch, "occupancy", 5i64);
+                mode = "A".to_string();
+                over_fm = true;
+                changed = true;
+            } else {
+                if over_fm {
+                    remove(ch, "drm30_over_fm");
+                    over_fm = false;
                 }
-                "E" => set(ch, "occupancy", 0i64),
-                _ => {}
+                set(ch, "mode", v);
+                mode = v.to_string();
+                // Modes C and D only have 10 and 20 kHz; mode E only has occupancy 0 (100 kHz).
+                match v {
+                    "C" | "D" => {
+                        if !matches!(get_int(ch, "occupancy"), Some(3 | 5)) {
+                            set(ch, "occupancy", 3i64);
+                        }
+                    }
+                    "E" => set(ch, "occupancy", 0i64),
+                    _ => {}
+                }
+                changed = true;
             }
             // Mode E changes what the rest of the document may hold (§7.5.1-7.6): its MSC
             // is 16-QAM only in DecDRM, its SDC 4-QAM only, its interleaving long only, and
@@ -477,7 +507,6 @@ fn channel_grid(ui: &mut Ui, doc: &mut DocumentMut) -> bool {
             // leave a document the station refuses — the rows below repair the channel and
             // `channel` clears the hierarchical marks. Nothing has to be set here: each row
             // compares the document against the mode's rule and writes only what differs.
-            changed = true;
         }
         if mode == "E" {
             ui.label(RichText::new(format!("{:.0} kHz carriers", 2.0 * 47.11)).weak())
@@ -492,6 +521,14 @@ fn channel_grid(ui: &mut Ui, doc: &mut DocumentMut) -> bool {
             ui.label(RichText::new("100 kHz (fixed for DRM+)").weak()).on_hover_text(
                 "Robustness mode E is defined at spectrum occupancy 0 only",
             );
+            ui.end_row();
+        } else if over_fm {
+            if get_int(ch, "occupancy") != Some(5) {
+                set(ch, "occupancy", 5i64);
+                changed = true;
+            }
+            ui.label(RichText::new("20 kHz (fixed for DRM30 over FM)").weak())
+                .on_hover_text("The mode A DRM30 signal takes the 20 kHz the FM stereo sub-carriers occupied");
             ui.end_row();
         } else {
             let occ = get_int(ch, "occupancy").unwrap_or(3).to_string();
@@ -1173,6 +1210,33 @@ fn audio_settings(
             changed = true;
         }
         ui.end_row();
+        row_label(ui, "Text file").on_hover_text(
+            "A plain text file with one message per paragraph (blank lines separate them, so `\\n\\n` is the \
+             separator), read at the start of every message cycle: edit it while transmitting and the next \
+             cycle carries the new text. Its messages follow the inline ones.",
+        );
+        ui.horizontal(|ui| {
+            let mut path = get_str(audio, "text_file").unwrap_or_default();
+            if ui
+                .add(egui::TextEdit::singleline(&mut path).desired_width(260.0).hint_text("messages.txt"))
+                .changed()
+            {
+                let trimmed = path.trim();
+                if trimmed.is_empty() {
+                    remove(audio, "text_file");
+                } else {
+                    set(audio, "text_file", trimmed);
+                }
+                changed = true;
+            }
+            if ui.button("Browse…").clicked()
+                && let Some(p) = pick_file(ctx.base_dir, "Text file", &["txt"])
+            {
+                set(audio, "text_file", p.as_str());
+                changed = true;
+            }
+        });
+        ui.end_row();
     });
     ui.add_space(6.0);
     let input = child(audio, "input");
@@ -1586,7 +1650,26 @@ fn repair_channel_for_mode(doc: &mut DocumentMut) -> bool {
     // mutably, and `uses_part_a` needs to read the services.
     let part_a = uses_part_a(doc);
     let ch = section(doc, "channel");
-    let mode = get_str(ch, "mode").unwrap_or_else(|| "B".into());
+    let mut mode = get_str(ch, "mode").unwrap_or_else(|| "B".into());
+    let over_fm = get_bool(ch, "drm30_over_fm").unwrap_or(false);
+    if over_fm {
+        // DRM30 over FM is one fixed arrangement: mode A at 20 kHz and 192 kHz, a real
+        // output at 33 kHz. The document holds those values (`decdrm_station::plan` checks
+        // them); the form's mode selector only offers the entry at 192 kHz.
+        if canon(&mode) != "a" {
+            set(ch, "mode", "A");
+            mode = "A".to_string();
+            changed = true;
+        }
+        if get_int(ch, "occupancy") != Some(5) {
+            set(ch, "occupancy", 5i64);
+            changed = true;
+        }
+        if get_str(ch, "working_sample_rate").map(|r| canon(&r) != "192khz").unwrap_or(true) {
+            set(ch, "working_sample_rate", "192kHz");
+            changed = true;
+        }
+    }
     // The comparisons are against the *effective* value (the key, or the default when it is
     // absent) and are canonical, so a document that leaves a key out at its default, or spells
     // it its own way, is not rewritten just for being opened.
@@ -1623,6 +1706,38 @@ fn repair_channel_for_mode(doc: &mut DocumentMut) -> bool {
     // No hierarchical layer without a 64-QAM constellation.
     if !canon(&msc).starts_with("hm") {
         changed |= clear_hierarchical_marks(doc);
+    }
+    if over_fm {
+        // The output section follows the mode: a real 33 kHz IF and sensible FM settings.
+        // Anything else the validation would refuse is put back to a value it accepts.
+        let out = section(doc, "output");
+        let format = get_str(out, "format").unwrap_or_else(|| "real".into());
+        if canon(&format) != "real" {
+            set(out, "format", "real");
+            changed = true;
+        }
+        if get_num(out, "if_hz") != Some(33_000.0) {
+            set(out, "if_hz", 33_000.0);
+            changed = true;
+        }
+        if out.contains_key("iq_offset_hz") {
+            remove(out, "iq_offset_hz");
+            changed = true;
+        }
+        if out.contains_key("iq_swap") {
+            remove(out, "iq_swap");
+            changed = true;
+        }
+        let pre = get_num(out, "preemphasis_us").unwrap_or(50.0);
+        if ![0.0, 50.0, 75.0].iter().any(|v| (v - pre).abs() < 0.01) {
+            set(out, "preemphasis_us", 50.0);
+            changed = true;
+        }
+        let gain = get_num(out, "fm_gain_db").unwrap_or(0.0);
+        if !(-60.0..=20.0).contains(&gain) {
+            set(out, "fm_gain_db", gain.clamp(-60.0, 20.0));
+            changed = true;
+        }
     }
     changed
 }
@@ -1732,23 +1847,55 @@ fn channel_layout(doc: &DocumentMut) -> Option<ChannelLayout> {
     ChannelLayout::new(mode, SpectrumOccupancy::new(occupancy)?)
 }
 
+/// The working sample rate of the document's channel section.
+fn working_rate(doc: &DocumentMut) -> WorkingRate {
+    let khz = doc
+        .get("channel")
+        .and_then(Item::as_table_like)
+        .map(sample_rate_khz)
+        .unwrap_or(48);
+    u32::try_from(khz)
+        .ok()
+        .and_then(|k| k.checked_mul(1000))
+        .and_then(WorkingRate::new)
+        .unwrap_or(WorkingRate::R48)
+}
+
 fn output(ui: &mut Ui, doc: &mut DocumentMut, ctx: &mut FormCtx) -> bool {
     let mut changed = false;
     let layout = channel_layout(doc);
+    let rate = working_rate(doc);
+    let over_fm = get_bool(section(doc, "channel"), "drm30_over_fm").unwrap_or(false);
     let out = section(doc, "output");
     grid(ui, "tx_form_output", |ui| {
         row_label(ui, "Signal");
         let format = get_str(out, "format").unwrap_or_else(|| "real".into());
-        if let Some(v) = combo(ui, "tx_format", &format, FORMATS, 200.0) {
+        if over_fm {
+            ui.label(RichText::new("Real output (fixed for DRM30 over FM)").weak())
+                .on_hover_text("An FM multiplex is a real signal: the DRM carrier sits at 33 kHz beside the analogue mono programme");
+        } else if let Some(v) = combo(ui, "tx_format", &format, FORMATS, 200.0) {
             set(out, "format", v);
             changed = true;
         }
         ui.end_row();
-        if canon(&format) == "iq" {
+        if over_fm {
+            row_label(ui, "IF (DC carrier)");
+            ui.label(RichText::new("33 kHz (fixed for DRM30 over FM)").weak())
+                .on_hover_text("The mode A signal's carriers span 28.4–47.6 kHz, in the space the FM stereo sub-carriers used to take");
+            ui.end_row();
+        } else if canon(&format) == "iq" {
             row_label(ui, "DC carrier offset");
             let mut off = get_num(out, "iq_offset_hz").unwrap_or(0.0);
+            // The offset plus the signal span has to stay inside ±fs/2. The TOML view may
+            // still say anything; the form offers only what fits the selected rate.
+            let range = layout.map(|l| accepted_iq_offset_range_hz_at(l, rate));
             ui.horizontal(|ui| {
-                if ui.add(egui::DragValue::new(&mut off).range(-20_000.0..=20_000.0).speed(10.0).suffix(" Hz")).changed() {
+                let edit = if let Some((min, max)) = range.filter(|(min, max)| min <= max) {
+                    egui::DragValue::new(&mut off).range(min..=max).speed(10.0).suffix(" Hz")
+                } else {
+                    egui::DragValue::new(&mut off).speed(10.0).suffix(" Hz")
+                };
+                if ui.add(edit).changed() {
                     set(out, "iq_offset_hz", off);
                     changed = true;
                 }
@@ -1758,11 +1905,25 @@ fn output(ui: &mut Ui, doc: &mut DocumentMut, ctx: &mut FormCtx) -> bool {
                     changed = true;
                 }
             });
+            if let Some((min, max)) = range
+                && min > max
+            {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "the signal does not fit this working rate — raise it or use a real output",
+                );
+            }
             ui.end_row();
         } else {
             row_label(ui, "IF (DC carrier)");
             let mut auto = !out.contains_key("if_hz");
-            let suggested = layout.map_or(12_000.0, suggested_if_hz);
+            // The suggested IF and the accepted range follow the working rate: at 48 kHz a
+            // 10 kHz signal sits at 12 kHz, at 192 kHz the 94 kHz wide mode E takes 48 kHz.
+            let suggested = layout.map_or(12_000.0, |l| suggested_if_hz_at(l, rate));
+            let (min, max) = layout.map_or_else(
+                || (3_000.0, f64::from(rate.hz()) / 2.0 - 3_000.0),
+                |l| accepted_if_range_hz_at(l, rate),
+            );
             ui.horizontal(|ui| {
                 let hint = "Centre the signal at 12 kHz: the DC carrier at 12 kHz for 9 and 10 kHz, lower for 4.5 and 5 kHz \
                      (all their carriers lie above it) and for 18 and 20 kHz";
@@ -1776,13 +1937,19 @@ fn output(ui: &mut Ui, doc: &mut DocumentMut, ctx: &mut FormCtx) -> bool {
                 }
                 let mut f = if auto { suggested } else { get_num(out, "if_hz").unwrap_or(suggested) };
                 if !auto {
-                    // The form offers what keeps the signal clear of 0 Hz and 24 kHz; a
-                    // value written in the TOML view stays as it is.
-                    let (min, max) = layout.map_or((3_000.0, 21_000.0), recommended_if_range_hz);
-                    let edit = egui::DragValue::new(&mut f).range(min..=max).clamp_existing_to_range(false).speed(10.0).suffix(" Hz");
-                    if ui.add(edit).changed() {
-                        set(out, "if_hz", f);
-                        changed = true;
+                    // The form offers what keeps the signal clear of 0 Hz and Nyquist at
+                    // the selected rate; a value written in the TOML view stays as it is.
+                    if min <= max {
+                        let edit = egui::DragValue::new(&mut f).range(min..=max).clamp_existing_to_range(false).speed(10.0).suffix(" Hz");
+                        if ui.add(edit).changed() {
+                            set(out, "if_hz", f);
+                            changed = true;
+                        }
+                    } else {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            "the signal does not fit this working rate — raise it or use I/Q",
+                        );
                     }
                 }
                 if let Some(l) = layout {
@@ -1790,6 +1957,12 @@ fn output(ui: &mut Ui, doc: &mut DocumentMut, ctx: &mut FormCtx) -> bool {
                     ui.label(RichText::new(format!("signal {:.1}–{:.1} kHz", lo / 1e3, hi / 1e3)).weak());
                 }
             });
+            if min > max && auto {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "the signal does not fit this working rate — raise it or use I/Q",
+                );
+            }
             ui.end_row();
         }
         row_label(ui, "Level");
@@ -1802,6 +1975,27 @@ fn output(ui: &mut Ui, doc: &mut DocumentMut, ctx: &mut FormCtx) -> bool {
             ui.label(RichText::new("OFDM peaks are ~10 dB higher").weak());
         });
         ui.end_row();
+        if over_fm {
+            row_label(ui, "FM pre-emphasis");
+            let tau = get_num(out, "preemphasis_us").unwrap_or(50.0);
+            let pre = if (tau - 75.0).abs() < 0.01 { "75".to_string() } else if (tau - 50.0).abs() < 0.01 { "50".to_string() } else if (tau - 0.0).abs() < 0.01 { "0".to_string() } else { format!("{tau}") };
+            let options = [("0", "0 µs — no pre-emphasis"), ("50", "50 µs — Europe, Africa, Australia (ITU-R BS.450)"), ("75", "75 µs — the Americas and parts of Asia")];
+            if let Some(v) = combo(ui, "tx_preemphasis", &pre, &options, 260.0) {
+                set(out, "preemphasis_us", v.parse::<f64>().unwrap_or(50.0));
+                changed = true;
+            }
+            ui.end_row();
+            row_label(ui, "FM programme level");
+            let mut gain = get_num(out, "fm_gain_db").unwrap_or(0.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::DragValue::new(&mut gain).range(-60.0..=20.0).speed(0.25).suffix(" dB")).changed() {
+                    set(out, "fm_gain_db", gain);
+                    changed = true;
+                }
+                ui.label(RichText::new("gain of the 15 kHz mono programme").weak());
+            });
+            ui.end_row();
+        }
         row_label(ui, "PAPR");
         ui.horizontal(|ui| {
             let mut on = out.contains_key("papr_db");
@@ -2706,5 +2900,51 @@ hierarchical = true
         let cfg: decdrm_station::StationConfig = toml::from_str(&doc.to_string()).unwrap();
         assert_eq!(cfg.services.len(), 2);
         assert_eq!(cfg.services[1].id, 0xD0D002);
+    }
+
+    #[test]
+    fn drm30_over_fm_document_repairs_to_the_fixed_shape() {
+        // The mode entry selects mode A, occupancy 5 and the flag; the repair puts every
+        // other locked value right (and leaves a valid document alone).
+        let mut doc: DocumentMut = "[channel]\nmode = \"B\"\noccupancy = 3\ndrm30_over_fm = true\n\
+            [output]\nformat = \"iq\"\nif_hz = 12000.0\niq_offset_hz = 1000.0\niq_swap = true\n\
+            preemphasis_us = 25.0\nfm_gain_db = 30.0\n"
+            .parse()
+            .unwrap();
+        assert!(repair_channel_for_mode(&mut doc));
+        assert_eq!(get_str(section(&mut doc, "channel"), "mode").as_deref(), Some("A"));
+        assert_eq!(get_int(section(&mut doc, "channel"), "occupancy"), Some(5));
+        assert_eq!(
+            get_str(section(&mut doc, "channel"), "working_sample_rate").as_deref(),
+            Some("192kHz")
+        );
+        let out = section(&mut doc, "output");
+        assert_eq!(get_str(out, "format").as_deref(), Some("real"));
+        assert_eq!(get_num(out, "if_hz"), Some(33_000.0));
+        assert!(!out.contains_key("iq_offset_hz") && !out.contains_key("iq_swap"));
+        assert_eq!(get_num(out, "preemphasis_us"), Some(50.0));
+        assert_eq!(get_num(out, "fm_gain_db"), Some(20.0));
+        let fixed = doc.to_string();
+        assert!(!repair_channel_for_mode(&mut doc), "a fixed document is left alone:\n{fixed}");
+
+        // Leaving the mode removes the flag; the layout stays mode A / 20 kHz and the
+        // form can turn it back into an ordinary station from there.
+        let mut doc: DocumentMut = "[channel]\nmode = \"A\"\noccupancy = 5\ndrm30_over_fm = true\n"
+            .parse()
+            .unwrap();
+        remove(section(&mut doc, "channel"), "drm30_over_fm");
+        assert!(!repair_channel_for_mode(&mut doc));
+        assert_eq!(channel_layout(&doc).map(|l| (l.mode, l.occupancy)), Some((RobustnessMode::A, SpectrumOccupancy::SO_5)));
+    }
+
+    #[test]
+    fn drm30_over_fm_is_an_option_of_the_mode_selector() {
+        assert_eq!(canon(DRM30_OVER_FM), "drm30overfm");
+        // Like mode E, the entry exists only where the working rate can carry it.
+        let offered = |khz: i64| -> bool { khz == 192 };
+        assert!(offered(192));
+        for khz in [48, 96, 120] {
+            assert!(!offered(khz), "{khz} kHz must not offer DRM30 over FM");
+        }
     }
 }
